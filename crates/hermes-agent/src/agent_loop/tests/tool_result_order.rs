@@ -143,3 +143,68 @@ fn a_policy_note_never_separates_tool_calls_from_their_results() {
         );
     }
 }
+
+#[test]
+fn concurrent_results_keep_original_call_order() {
+    let _env = env_test_lock();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (fast_done_tx, fast_done_rx) = std::sync::mpsc::channel();
+    let fast_done_rx = std::sync::Arc::new(std::sync::Mutex::new(fast_done_rx));
+    let mut registry = ToolRegistry::new();
+    registry.register(
+        "slow",
+        ToolSchema::new("slow", "slow", JsonSchema::new("object")),
+        std::sync::Arc::new(move |_| {
+            fast_done_rx.lock().unwrap().recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            Ok("slow".to_string())
+        }),
+    );
+    registry.register(
+        "fast",
+        ToolSchema::new("fast", "fast", JsonSchema::new("object")),
+        std::sync::Arc::new(move |_| {
+            fast_done_tx.send(()).unwrap();
+            Ok("fast".to_string())
+        }),
+    );
+    let mut config = AgentConfig {
+        isolated: true,
+        skip_memory: true,
+        skip_context_files: true,
+        code_index_enabled: false,
+        ..Default::default()
+    };
+    let _home = isolate_route_learning_home(&mut config);
+    let agent = AgentLoop::new(
+        config,
+        std::sync::Arc::new(registry),
+        std::sync::Arc::new(DummyProvider),
+    );
+    let calls = vec![
+        fixture_tool_call("slow-id", "slow", "{}"),
+        fixture_tool_call("fast-id", "fast", "{}"),
+    ];
+    let mut tool_errors = Vec::new();
+    let results = runtime.block_on(agent.execute_tool_calls(
+        &calls,
+        0,
+        2,
+        &[],
+        false,
+        None,
+        None,
+        0,
+        &mut tool_errors,
+    ));
+    let ids = results
+        .iter()
+        .map(|result| result.tool_call_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["slow-id", "fast-id"]);
+    assert!(tool_errors.is_empty());
+}
