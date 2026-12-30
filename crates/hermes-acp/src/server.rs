@@ -378,6 +378,48 @@ mod tests {
     use crate::handler::HermesAcpHandler;
     use crate::permissions::{build_permission_request, PermissionOutcome};
 
+    struct EchoHandler;
+
+    #[async_trait::async_trait]
+    impl AcpHandler for EchoHandler {
+        async fn handle_request(&self, request: AcpRequest) -> AcpResponse {
+            AcpResponse::success(request.id, serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_on_distinguishes_null_ids_from_notifications() {
+        let session_manager = Arc::new(SessionManager::new());
+        let event_sink = Arc::new(EventSink::default());
+        let permission_store = Arc::new(PermissionStore::new());
+        let server = AcpServer::with_components(
+            Arc::new(EchoHandler),
+            session_manager,
+            event_sink,
+            permission_store,
+        );
+        let input = br#"{"jsonrpc":"2.0","method":"status.get"}
+{"jsonrpc":"2.0","id":null,"method":"status.get"}
+{"jsonrpc":"2.0","method":"session/prompt","params":{}}
+{"jsonrpc":"2.0","id":null,"method":"session/prompt","params":{}}"#;
+        let mut output = Vec::new();
+        server.run_on(&input[..], &mut output).await.unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines
+            .iter()
+            .all(|line| line.get("method").is_none() && line.get("id").is_some()));
+        assert!(lines.iter().all(|line| line["id"].is_null()));
+        assert!(lines
+            .iter()
+            .all(|line| line["result"] == serde_json::json!({})));
+    }
+
     #[tokio::test]
     async fn run_on_flushes_pending_events_after_each_response() {
         let session_manager = Arc::new(SessionManager::new());
