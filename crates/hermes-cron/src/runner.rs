@@ -995,10 +995,11 @@ impl CronRunner {
             Some(control) => control.stripped_output.as_str(),
             None => stdout.as_ref(),
         };
+        let stderr = String::from_utf8_lossy(&output.stderr);
         Ok(ScriptRun {
             success: output.status.success(),
             stdout: redact_script_output(visible),
-            stderr: redact_script_output(&String::from_utf8_lossy(&output.stderr)),
+            stderr: redact_script_output(stderr.as_ref()),
             code: output
                 .status
                 .code()
@@ -2169,6 +2170,48 @@ tools_config:
 
         let err = build_cron_skill_prompt(&["evil-skill".to_string()]).expect_err("blocked");
         assert!(err.to_string().contains("blocked cron skill"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_output_is_redacted_before_return() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("HERMES_HOME", home.path().to_string_lossy().as_ref());
+        let _ignore_user_config = EnvGuard::set("HERMES_IGNORE_USER_CONFIG", "1");
+        let runner = CronRunner::new(
+            Arc::new(MockLlmProvider::Success),
+            Arc::new(ToolRegistry::new()),
+        );
+        let mut job = CronJob::new("* * * * *", "unused");
+        job.script_shell = Some("/bin/sh".to_string());
+        job.script_timeout_seconds = Some(5);
+        let script = "printf 'token=abcdefghijklmnopqrstuvwxyz\\n'; printf 'password=abcdefghijklmnopqrstuvwxyz\\n' >&2";
+
+        let run = block_on(runner.execute_script(&job, script, Some(work.path())))
+            .expect("script execution");
+
+        assert!(
+            !run.stdout.contains("abcdefghijklmnopqrstuvwxyz"),
+            "stdout leaked: {}",
+            run.stdout
+        );
+        assert!(
+            !run.stderr.contains("abcdefghijklmnopqrstuvwxyz"),
+            "stderr leaked: {}",
+            run.stderr
+        );
+        assert!(
+            run.stdout.contains("...") || run.stdout.contains("[REDACTED"),
+            "stdout: {}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("...") || run.stderr.contains("[REDACTED"),
+            "stderr: {}",
+            run.stderr
+        );
     }
 
     pub(crate) struct EnvGuard {
