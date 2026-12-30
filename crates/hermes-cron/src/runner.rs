@@ -911,19 +911,34 @@ impl CronRunner {
             .await
             .map_err(CronError::Scheduler)?;
         let timeout_secs = script_timeout_secs(job);
+        let timeout_error = || {
+            CronError::Scheduler(format!(
+                "script timed out after {}s (job={})",
+                timeout_secs, job.id
+            ))
+        };
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(timeout_secs);
         let run = async {
-            let mut command = if let Some(script_path) = resolve_cron_script_path(script)? {
-                command_for_script_path(&script_path).await?
-            } else {
-                let mut command = Command::new(shell_for_inline_script(job)?);
-                command.arg("-lc").arg(script);
-                command.suppress_windows_console();
-                command
-            };
-            if let Some(workdir) = workdir {
-                command.current_dir(workdir);
-                command.env("TERMINAL_CWD", workdir);
-            }
+            let mut command = timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                async {
+                    let mut command = if let Some(script_path) = resolve_cron_script_path(script)? {
+                        command_for_script_path(&script_path).await?
+                    } else {
+                        let mut command = Command::new(shell_for_inline_script(job)?);
+                        command.arg("-lc").arg(script);
+                        command.suppress_windows_console();
+                        command
+                    };
+                    if let Some(workdir) = workdir {
+                        command.current_dir(workdir);
+                        command.env("TERMINAL_CWD", workdir);
+                    }
+                    Ok::<Command, CronError>(command)
+                },
+            )
+            .await
+            .map_err(|_| timeout_error())??;
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -956,7 +971,8 @@ impl CronRunner {
                 let status = process.child.as_mut().expect("script child").wait().await;
                 (status, stdout, stderr)
             };
-            match timeout(StdDuration::from_secs(timeout_secs), wait_and_read).await {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match timeout(remaining, wait_and_read).await {
                 Ok((status, stdout, stderr)) => {
                     let status = status.map_err(|e| {
                         CronError::Scheduler(format!("script execution failed: {e}"))
@@ -975,6 +991,8 @@ impl CronRunner {
                     })
                 }
                 Err(_) => {
+                    #[cfg(target_os = "macos")]
+                    let _ = process.tree.kill_session_jobs();
                     let _ = process.tree.kill();
                     if let Some(child) = process.child.as_mut() {
                         let _ = child.start_kill();
@@ -983,10 +1001,7 @@ impl CronRunner {
                     process.child.take();
                     stdout_task.abort();
                     stderr_task.abort();
-                    Err(CronError::Scheduler(format!(
-                        "script timed out after {}s (job={})",
-                        timeout_secs, job.id
-                    )))
+                    Err(timeout_error())
                 }
             }
         };
@@ -1990,6 +2005,7 @@ tools_config:
         let work = tempfile::tempdir().unwrap();
         let _home = EnvGuard::set("HERMES_HOME", home.path().to_string_lossy().as_ref());
         let _ignore_user_config = EnvGuard::set("HERMES_IGNORE_USER_CONFIG", "1");
+        let _timeout = EnvGuard::remove("HERMES_CRON_SCRIPT_TIMEOUT");
         let runner = CronRunner::new(
             Arc::new(MockLlmProvider::Success),
             Arc::new(ToolRegistry::new()),
