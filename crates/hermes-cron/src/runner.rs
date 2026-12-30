@@ -996,7 +996,9 @@ impl CronRunner {
                     let _ = process.tree.kill();
                     if let Some(child) = process.child.as_mut() {
                         let _ = child.start_kill();
-                        let _ = child.wait().await;
+                        // Reaping can block in uninterruptible I/O. Do not extend
+                        // the script timeout indefinitely while waiting for it.
+                        let _ = timeout(StdDuration::from_millis(250), child.wait()).await;
                     }
                     process.child.take();
                     stdout_task.abort();
