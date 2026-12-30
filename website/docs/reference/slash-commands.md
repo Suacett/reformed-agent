@@ -60,7 +60,7 @@ Type `/` to open the completion menu. Type command names in lower case. You can 
 | Command | Description |
 |---------|-------------|
 | `/config [get <key>\|set <key> <value>]` | Prints the configuration or one value. Keys and header values show as `***`. `set` accepts `model`, `personality` and `max_turns`, and lasts until you quit or use `/reload`. |
-| `/model [name\|provider:model]` | Opens the model picker, or switches model and saves it as the default. Other forms are `failover`, `backend`, `harness`, `refresh`, `explain` and `why-not`. |
+| `/model [name\|provider:model]` | Opens the model picker, or switches model and saves it as the default. A name without a provider keeps the current one. See [Which provider a model name uses](https://github.com/yungSNAT/reformed-agent/blob/main/website/docs/user-guide/configuring-models.md#which-provider-a-model-name-uses). Other forms are `failover`, `backend`, `harness`, `refresh`, `explain` and `why-not`. |
 | `/provider` | Prints the current model and the providers that have models. |
 | `/auth [status\|verify\|refresh]` | Prints, checks or refreshes the sign-in for the current provider. |
 | `/codex-runtime [auto\|codex_app_server]` (alias: `/codex_runtime`) | Shows or saves the runtime for OpenAI and Codex models. A change applies from the next session. |
@@ -123,7 +123,7 @@ Type `/` to open the completion menu. Type command names in lower case. You can 
 | `/subgoal [show\|<text>\|complete <n>\|impossible <n>\|undo <n>\|remove <n>\|clear]` | Manages a checklist for this session. |
 | `/kanban [subcommand]` (alias: `/tasks`) | Manages the task board. Subcommands include `status`, `boards`, `use`, `add`, `move`, `claim`, `block`, `done`, `dispatch` and `help`. |
 | `/claims [status\|on\|off]` | Shows or saves whether repository reviews must tag their claims with evidence. |
-| `/quorum [status\|on\|off\|voters <2..8>\|models <a,b>\|run]` | Sets up answers from several models. `run` applies it to your next prompt and needs `on` first. |
+| `/quorum [status\|on\|off\|voters <2..8>\|models <a,b>\|run]` | Sets up answers from several models. A name without a provider keeps the current one. `run` applies it to your next prompt and needs `on` first. |
 | `/moa <prompt>` | Runs one prompt through the default Mixture of Agents preset, then restores your model. |
 | `/swarm [status\|on\|off\|plan [mode]\|run [passes]\|cancel\|artifact]` (alias: `/swarms`) | `plan` only prints a plan. `run` applies several models to your next prompt, as `/quorum run` does, and needs `/swarm on` first. |
 | `/sethome [status\|<text>\|clear]` (alias: `/set-home`) | Shows, saves or clears a home marker. Nothing uses the marker yet. |

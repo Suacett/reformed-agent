@@ -160,12 +160,7 @@ async fn handle_quorum_command(app: &mut App, args: &[&str]) -> Result<CommandRe
                 if raw.starts_with(':') {
                     continue;
                 }
-                let normalized = normalize_model_target_for_providers(
-                    &app.current_model,
-                    raw.as_str(),
-                    &configured_providers,
-                    None,
-                );
+                let normalized = typed_model_target(app, &raw, &configured_providers, None);
                 let (provider, model_id) = split_provider_model(&normalized);
                 let provider = provider.trim().to_ascii_lowercase();
                 let model_id = model_id.trim();

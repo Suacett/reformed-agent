@@ -58,6 +58,23 @@ fn build_gateway_cron_scheduler(
     (cron_dir, CronScheduler::new(cron_persistence, cron_runner))
 }
 
+/// The gateway for the messaging platforms, which saves a chosen model at `config_path`.
+fn messaging_gateway(config: &GatewayConfig, config_path: &Path, dm: DmManager) -> Gateway {
+    let runtime = RuntimeGatewayConfig {
+        model: config.model.clone(),
+        model_switch_persist_by_default: config.model_switch.persist_switch_by_default,
+        model_switch_config_path: Some(config_path.to_string_lossy().into_owned()),
+        streaming_enabled: config.streaming.enabled,
+        display: config.display.clone(),
+        service_tier: config.agent.normalized_service_tier(),
+        quick_commands: config.quick_commands.clone(),
+        kanban_dispatch_in_gateway: config.kanban.dispatch_in_gateway,
+        ..RuntimeGatewayConfig::default()
+    };
+    let sessions = Arc::new(SessionManager::new(config.session.clone()));
+    Gateway::new(sessions, dm, runtime).with_model_settings(Arc::new(config.clone()))
+}
+
 // A spawned task owns the gateway for as long as its borrowed method is running.
 async fn gateway_task<Interval, Output>(
     gateway: Arc<Gateway>,
@@ -242,23 +259,7 @@ async fn run_gateway_with_config(
             }
 
             // Build gateway runtime and context-aware message handler.
-            let runtime_gateway_config = RuntimeGatewayConfig {
-                model: config.model.clone(),
-                model_switch_persist_by_default: config.model_switch.persist_switch_by_default,
-                model_switch_config_path: Some(
-                    hermes_state_root(&cli)
-                        .join("config.yaml")
-                        .to_string_lossy()
-                        .to_string(),
-                ),
-                streaming_enabled: config.streaming.enabled,
-                display: config.display.clone(),
-                service_tier: config.agent.normalized_service_tier(),
-                quick_commands: config.quick_commands.clone(),
-                kanban_dispatch_in_gateway: config.kanban.dispatch_in_gateway,
-                ..RuntimeGatewayConfig::default()
-            };
-            let session_manager = Arc::new(SessionManager::new(config.session.clone()));
+            let config_path = hermes_state_root(&cli).join("config.yaml");
             let dm_manager = build_gateway_dm_manager(&config);
             let session_browsers =
                 hermes_tools::SessionBrowsers::new(hermes_tools::isolated_browser_backend_from_env);
@@ -266,7 +267,7 @@ async fn run_gateway_with_config(
                 session_browsers.clone(),
             );
             let gateway = Arc::new(
-                Gateway::new(session_manager, dm_manager, runtime_gateway_config)
+                messaging_gateway(&config, &config_path, dm_manager)
                     .with_browser_retirement(browser_releases.retirer()),
             );
             gateway
@@ -1395,6 +1396,7 @@ async fn prepare_gateway_agent_turn(
         gateway_turn_tool_overrides(terminal_backend, gateway, ctx),
     ));
     let effective_model = resolve_model_for_gateway(
+        config,
         config
             .model
             .as_deref()

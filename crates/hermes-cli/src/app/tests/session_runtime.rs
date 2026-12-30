@@ -999,6 +999,31 @@ fn test_apply_cli_runtime_overrides_applies_provider_to_prefixed_model() {
 }
 
 #[test]
+fn cli_model_flag_keeps_the_provider_in_the_settings() {
+    for (settings, flags, expected) in [
+        (Some("ollama:qwen3:8b"), &["-m", "llama3:8b"][..], "ollama:llama3:8b"),
+        (Some("ollama:qwen3:8b"), &["-m", "gpt-4o-mini"], "ollama:gpt-4o-mini"),
+        (Some("ollama:qwen3:8b"), &["-m", "openai:gpt-4o"], "openai:gpt-4o"),
+        // With no provider in the settings, the start-up checks choose one.
+        (None, &["-m", "gpt-4o-mini"], "gpt-4o-mini"),
+        (Some("openai:gpt-5.5"), &["-m", "gpt-4o", "--provider", "nous"], "nous:gpt-4o"),
+        // A provider given with the model takes the place of the one in the settings.
+        (Some("ollama:qwen3:8b"), &["-m", "mistral:7b", "--provider", "mistral"], "mistral:7b"),
+        (None, &["-m", "llama3:8b", "--provider", "ollama"], "ollama-local:llama3:8b"),
+        (Some("ollama:qwen3:8b"), &["-m", "a/b:free", "--provider", "openrouter"], "openrouter:a/b:free"),
+    ] {
+        let mut cfg = GatewayConfig {
+            model: settings.map(str::to_string),
+            ..Default::default()
+        };
+        let args = [&["reformed"][..], flags].concat();
+        let cli = <Cli as clap::Parser>::try_parse_from(args).expect("parse cli");
+        apply_cli_runtime_overrides(&mut cfg, &cli);
+        assert_eq!(cfg.model.as_deref(), Some(expected), "{flags:?}");
+    }
+}
+
+#[test]
 fn test_apply_cli_runtime_overrides_applies_provider_to_bare_model() {
     let mut cfg = GatewayConfig {
         model: Some("moonshotai/kimi-k2.6".to_string()),

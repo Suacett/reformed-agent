@@ -353,7 +353,7 @@ fn with_extra_body_field(extra_body: Option<Value>, key: &str, value: Value) -> 
 }
 
 pub fn resolve_cli_chat_provider_model_for_config_with<S: AsRef<str>>(
-    config_model: Option<&str>,
+    config: &GatewayConfig,
     model_override: Option<&str>,
     provider_override: Option<&str>,
     configured_providers: &[S],
@@ -365,7 +365,9 @@ pub fn resolve_cli_chat_provider_model_for_config_with<S: AsRef<str>>(
         .map(|v| v.to_ascii_lowercase());
     let model_override = model_override.map(str::trim).filter(|v| !v.is_empty());
 
-    let mut current_model = config_model
+    let mut current_model = config
+        .model
+        .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(hermes_core::model_capabilities::DEFAULT_OPENAI_MODEL)
@@ -380,6 +382,14 @@ pub fn resolve_cli_chat_provider_model_for_config_with<S: AsRef<str>>(
                 current_model = model_env.to_string();
             }
         }
+    }
+    if provider_override.is_none() {
+        let split = hermes_core::providers::split_qualified_provider_model;
+        if split(&current_model, configured_providers, None).is_none() {
+            // This explains a name such as `anthropic`, which a command may not take.
+            normalize_provider_model(&current_model)?;
+        }
+        current_model = config.keep_settings_provider(config.model.as_deref(), &current_model);
     }
     if let Some(provider) = provider_override.as_deref() {
         if let Some((_, model_name)) = hermes_core::providers::split_qualified_provider_model(
@@ -410,8 +420,12 @@ pub fn resolve_cli_chat_provider_model_with(
     provider_override: Option<&str>,
     normalize_provider_model: impl Fn(&str) -> Result<String, AgentError>,
 ) -> Result<String, AgentError> {
+    let config = GatewayConfig {
+        model: config_model.map(str::to_string),
+        ..GatewayConfig::default()
+    };
     resolve_cli_chat_provider_model_for_config_with(
-        config_model,
+        &config,
         model_override,
         provider_override,
         &[] as &[&str],

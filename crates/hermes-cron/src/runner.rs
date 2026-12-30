@@ -777,6 +777,7 @@ impl CronRunner {
         let (runtime_config, cloud_escalation) = self.run_settings()?;
         let mut config = AgentConfig {
             cloud_escalation,
+            skip_context_references: true,
             ..AgentConfig::default()
         };
         config.prefill_messages = load_prefill_messages(&runtime_config);
@@ -1430,6 +1431,27 @@ tools_config:
 
         let messages = runner.build_messages(&job).expect("messages");
         assert_eq!(messages[0].content.as_deref(), Some("Say hello"));
+    }
+
+    #[test]
+    fn scheduled_turn_preserves_the_job_text() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("home");
+        let _home = EnvGuard::set("HERMES_HOME", home.path().to_string_lossy().as_ref());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = CronRunner::new(
+            Arc::new(MockLlmProvider::CaptureMessages(Arc::clone(&seen))),
+            Arc::new(ToolRegistry::new()),
+        );
+        let prompt = "remind me about @file:Cargo.toml";
+        let job = CronJob::new("0 9 * * *", prompt).with_owner(
+            crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
+        );
+        block_on(runner.run_job(&job)).expect("scheduled turn");
+        let messages = seen.lock().expect("model input");
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some(prompt)));
     }
 
     #[test]

@@ -196,26 +196,9 @@ fn resolve_startup_model(config: &GatewayConfig, configured_model: &str) -> Stri
 
     // If config.model is a provider slug (e.g. "nous"), prefer that provider's
     // configured runtime model instead of sending the bare slug as a model id.
-    if let Some((provider, provider_cfg)) = config
-        .llm_providers
-        .iter()
-        .find(|(provider, _)| provider.eq_ignore_ascii_case(raw))
-    {
-        if let Some(runtime_model) = provider_cfg
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .filter(|m| !m.eq_ignore_ascii_case(provider))
-        {
-            if runtime_model.contains(':') {
-                return runtime_model.to_string();
-            }
-            return format!("{provider}:{runtime_model}");
-        }
-    }
-
-    raw.to_string()
+    config
+        .provider_default_model(raw)
+        .unwrap_or_else(|| raw.to_string())
 }
 
 fn sync_runtime_model_env(config: &GatewayConfig, provider_model: &str) {
