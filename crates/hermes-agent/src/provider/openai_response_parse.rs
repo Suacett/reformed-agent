@@ -160,6 +160,7 @@ fn parse_sse_chunk(json: &Value) -> Option<StreamChunk> {
 fn parse_openai_tool_calls(message_obj: &Value) -> Option<Vec<hermes_core::ToolCall>> {
     let arr = message_obj.get("tool_calls")?.as_array()?;
     let mut seen = std::collections::HashSet::with_capacity(arr.len());
+    let mut seen_provider_calls = std::collections::HashSet::with_capacity(arr.len());
     let calls = arr
         .iter()
         .enumerate()
@@ -167,9 +168,18 @@ fn parse_openai_tool_calls(message_obj: &Value) -> Option<Vec<hermes_core::ToolC
             let function = tc.get("function")?;
             let name = function.get("name")?.as_str()?.to_string();
             let (arguments, _) = arguments_value_to_string(function.get("arguments"));
-            let raw_id = extract_tool_call_id(tc)
+            let raw_id = extract_tool_call_id(tc);
+            let id_base = raw_id
+                .clone()
                 .unwrap_or_else(|| deterministic_fallback_tool_call_id(idx, &name, &arguments));
-            let id = allocate_unique_tool_call_id(&mut seen, raw_id);
+            // Remove exact duplicate provider calls before repairing repeated IDs.
+            // Distinct IDs with identical arguments remain separate calls.
+            if let Some(raw_id) = raw_id {
+                if !seen_provider_calls.insert((raw_id, name.clone(), arguments.clone())) {
+                    return None;
+                }
+            }
+            let id = allocate_unique_tool_call_id(&mut seen, id_base);
             let extra_content = tc.get("extra_content").filter(|v| !v.is_null()).cloned();
 
             Some(hermes_core::ToolCall {
@@ -339,6 +349,31 @@ fn summarize_openai_response_shape(json: &Value) -> String {
 mod tool_call_id_settling_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parse_openai_tool_calls_deduplicates_provider_calls_before_id_repair() {
+        let msg = json!({
+            "tool_calls": [
+                {
+                    "id": "call_same",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                },
+                {
+                    "id": "call_same",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                },
+                {
+                    "id": "call_other",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                }
+            ]
+        });
+
+        let calls = parse_openai_tool_calls(&msg).expect("tool_calls parsed");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_same");
+        assert_eq!(calls[1].id, "call_other");
+    }
 
     #[test]
     fn parse_openai_tool_calls_settles_missing_blank_call_id_and_duplicates() {
