@@ -6,13 +6,12 @@ impl AgentLoop {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    /// Remove duplicate tool calls that share the same function name and arguments.
+    /// Remove duplicate tool calls that share the same non-empty tool-call ID.
     fn deduplicate_tool_calls(calls: &[ToolCall]) -> Vec<ToolCall> {
         let mut seen = HashSet::new();
         let mut deduped = Vec::new();
         for tc in calls {
-            let key = format!("{}:{}", tc.function.name, tc.function.arguments);
-            if seen.insert(key) {
+            if tc.id.is_empty() || seen.insert(tc.id.as_str()) {
                 deduped.push(tc.clone());
             } else {
                 tracing::warn!("Deduplicated tool call: {}", tc.function.name);

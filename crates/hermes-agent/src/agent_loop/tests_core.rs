@@ -1352,8 +1352,8 @@ fn compressing_runs_keep_the_prefill_and_the_persisted_user_message() {
 
 #[test]
 fn runs_store_only_the_tool_calls_they_answer() {
-    // The model repeats a call. The run executes it once, so the stored
-    // assistant message, and its replayed Anthropic blocks, keep one call.
+    // The model repeats a call with a new ID. Both calls are legitimate,
+    // so the stored assistant message and replayed Anthropic blocks keep both.
     fn repeated_call(id: &str) -> hermes_core::ToolCall {
         hermes_core::ToolCall {
             id: id.to_string(),
@@ -1488,7 +1488,7 @@ fn runs_store_only_the_tool_calls_they_answer() {
         .filter(|block| block["type"] == "tool_use")
         .filter_map(|block| block["id"].as_str())
         .collect();
-    assert_eq!(replayed, ["call_a"]);
+    assert_eq!(replayed, ["call_a", "call_b"]);
 }
 
 #[tokio::test]
