@@ -398,4 +398,8 @@ fn default_endpoint_comparison_uses_url_component_semantics() {
         default,
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1?mode=1"
     ));
+    assert!(!super::is_default_endpoint(
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1?mode=A",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1?mode=a"
+    ));
 }
