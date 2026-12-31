@@ -642,6 +642,35 @@ fn test_rewrite_compound_background_command_sub_depth_balance() {
     // quoted '&&' stays inside (bash prints "x" then "foo && bar").
     let nested_group = "echo \"$( (echo x) && echo \"foo && bar\")\" &";
     assert_eq!(rewrite_compound_background(nested_group), nested_group);
+    // A case block inside a substitution: arm patterns end in ')' but do not
+    // close the substitution, so the inner operators stay inside (bash prints
+    // "foo && bar"). The inner quotes are bare: bash nests them in the
+    // substitution.
+    let case_sub = "echo \"$(case x in x) echo \"foo && bar\";; esac)\" &";
+    assert_eq!(rewrite_compound_background(case_sub), case_sub);
+    // The same line with a real top-level operator after the string still
+    // rewrites.
+    assert_eq!(
+        rewrite_compound_background(
+            "echo \"$(case x in x) echo \"foo && bar\";; esac)\" && echo done &"
+        ),
+        "echo \"$(case x in x) echo \"foo && bar\";; esac)\" && { echo done & }"
+    );
+    // A parameter-expansion default containing ')' inside a substitution:
+    // the expansion must keep the substitution open so the '&&' after it
+    // stays inside the substitution (bash prints "a)b" then "done").
+    let expansion_sub = "echo $(printf a${m:-)b} && echo done) &";
+    assert_eq!(rewrite_compound_background(expansion_sub), expansion_sub);
+    // Backtick substitutions get their own quote context: quotes inside the
+    // backticks do not toggle the surrounding double quote, so the inner
+    // '&&' is not top-level (bash prints "xfoo && bar").
+    let backticks = "echo \"$(printf x)`echo \"foo && bar\"`\" &";
+    assert_eq!(rewrite_compound_background(backticks), backticks);
+    // With a real top-level operator after the word, the rewrite still works.
+    assert_eq!(
+        rewrite_compound_background("echo \"$(printf x)`echo \"foo && bar\"`\" && echo done &"),
+        "echo \"$(printf x)`echo \"foo && bar\"`\" && { echo done & }"
+    );
     // Identity guard: with no top-level operator, nothing is rewritten.
     let no_top_operator = "printf '%s' \"$(printf a && printf b)\" &";
     assert_eq!(

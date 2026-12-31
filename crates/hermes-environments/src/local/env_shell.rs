@@ -969,13 +969,50 @@ fn is_escaped(input: &str, idx: usize) -> bool {
 /// One quoting/grouping context. Context 0 is the command line itself; each
 /// `$(...)` pushes a fresh context so quotes and parentheses inside one
 /// substitution never leak into its parent, and a literal `)` inside a string
-/// within a substitution cannot close the substitution early.
+/// within a substitution cannot close the substitution early. `delim` records
+/// what closes this context: `)` for `$(` substitutions, a backtick for
+/// legacy `` `...` `` substitutions, and `None` for the command line.
 #[derive(Default)]
 struct ScanContext {
     single: bool,
     ansi_c: bool,
     double: bool,
     paren_depth: usize,
+    /// Open `${...}` expansions in this context: their default values may
+    /// contain `)` or `}` and only the matching `}` ends them.
+    expansion_depth: usize,
+    /// Open `case ... esac` blocks: their arm patterns end in `)`, which must
+    /// not be mistaken for a context delimiter until `esac` closes the block.
+    case_depth: usize,
+    delim: Option<u8>,
+}
+
+/// Legacy backtick substitutions alternate open/close like quotes: the first
+/// unescaped backtick pushes a context closed by the next one, so the quotes
+/// and operators inside belong to the substitution instead of the surrounding
+/// word.
+fn toggle_backtick_context(contexts: &mut Vec<ScanContext>) {
+    let top_is_backtick = contexts
+        .last()
+        .is_some_and(|ctx| ctx.delim == Some(b'`'));
+    if top_is_backtick {
+        contexts.pop();
+    } else {
+        contexts.push(ScanContext {
+            delim: Some(b'`'),
+            ..ScanContext::default()
+        });
+    }
+}
+
+/// True when `word` starts at `start` as a whole shell word, so `case` and
+/// `esac` keywords are not matched inside longer tokens or expansions.
+fn is_shell_word(line: &str, start: usize, word: &str) -> bool {
+    let end = start + word.len();
+    let not_word_char = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '{'));
+    line.get(start..end) == Some(word)
+        && line[..start].chars().next_back().is_none_or(not_word_char)
+        && line[end..].chars().next().is_none_or(not_word_char)
 }
 
 fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperator> {
@@ -1012,8 +1049,15 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
                 continue;
             }
             if ch == '$' && iter.peek().is_some_and(|(_, next)| *next == '(') {
-                contexts.push(ScanContext::default());
+                contexts.push(ScanContext {
+                    delim: Some(b')'),
+                    ..ScanContext::default()
+                });
                 iter.next();
+                continue;
+            }
+            if ch == '`' {
+                toggle_backtick_context(&mut contexts);
                 continue;
             }
             // A `)` reached with this context's quotes open is inside its
@@ -1038,9 +1082,31 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
                 }
             }
             '"' => contexts.last_mut().expect("scan context").double = true,
+            '`' => toggle_backtick_context(&mut contexts),
             '$' if iter.peek().is_some_and(|(_, next)| *next == '(') => {
-                contexts.push(ScanContext::default());
+                contexts.push(ScanContext {
+                    delim: Some(b')'),
+                    ..ScanContext::default()
+                });
                 iter.next();
+            }
+            '$' if iter.peek().is_some_and(|(_, next)| *next == '{') => {
+                contexts
+                    .last_mut()
+                    .expect("scan context")
+                    .expansion_depth += 1;
+            }
+            '}' if contexts.last().expect("scan context").expansion_depth > 0 => {
+                contexts.last_mut().expect("scan context").expansion_depth -= 1;
+            }
+            'c' if is_shell_word(line, idx, "case") => {
+                contexts.last_mut().expect("scan context").case_depth += 1;
+            }
+            'e' if is_shell_word(line, idx, "esac") => {
+                let ctx = contexts.last_mut().expect("scan context");
+                if ctx.case_depth > 0 {
+                    ctx.case_depth -= 1;
+                }
             }
             // Grouping parens nest inside whichever context holds them; the
             // substitution's own '(' was consumed by the push above, so its
@@ -1049,7 +1115,14 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
             ')' if contexts.last().expect("scan context").paren_depth > 0 => {
                 contexts.last_mut().expect("scan context").paren_depth -= 1;
             }
-            ')' if contexts.len() > 1 => {
+            // Only a `$(...)` context pops on `)`, and only when no `${...}`
+            // expansion or `case` block inside it is still open: their arm
+            // patterns and default values may contain `)`.
+            ')' if contexts.len() > 1
+                && contexts.last().expect("scan context").delim == Some(b')')
+                && contexts.last().expect("scan context").expansion_depth == 0
+                && contexts.last().expect("scan context").case_depth == 0 =>
+            {
                 contexts.pop();
             }
             ';' if contexts.len() == 1
