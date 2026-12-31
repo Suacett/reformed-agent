@@ -1040,6 +1040,149 @@ async fn paged_read_does_not_allocate_whole_file() {
     assert!(backend.read_file(path, None, None).await.is_err());
 }
 
+/// Counts every byte pulled through an inner reader, so paged-read tests can
+/// prove how much of the file the implementation actually read.
+struct CountingReader<R> {
+    inner: R,
+    bytes_pulled: usize,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &result {
+            this.bytes_pulled += buf.filled().len() - before;
+        }
+        result
+    }
+}
+
+/// Regression test for the #1919 review: a paged read must not pull the whole
+/// file, so an implementation that reads the entire file and decodes only the
+/// requested page fails here instead of silently passing.
+#[tokio::test]
+async fn paged_read_pulls_only_a_small_byte_budget() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("budget.txt");
+    // 200k short lines, ~1.5 MB: a whole-file implementation would pull all
+    // of it; a streaming one pulls one skip chunk plus the page.
+    let mut content = Vec::new();
+    for i in 0..200_000u32 {
+        content.extend_from_slice(format!("line{i}\n").as_bytes());
+    }
+    tokio::fs::write(&target, &content).await.unwrap();
+    let file = tokio::fs::File::open(&target).await.unwrap();
+    let mut counting = CountingReader {
+        inner: file,
+        bytes_pulled: 0,
+    };
+
+    let page = read_paged_page(
+        BufReader::new(&mut counting),
+        100,
+        1,
+        target.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page, "line100");
+    assert!(
+        counting.bytes_pulled < 256 * 1024,
+        "paged read pulled {} bytes; a whole-file read would pull {}",
+        counting.bytes_pulled,
+        content.len()
+    );
+}
+
+/// Regression test for the #1919 review: skipping past gigantic lines must
+/// stay cheap. The scan consumes skipped bytes in fixed chunks, so a page
+/// after a multi-megabyte line works and pulls bounded extra memory.
+#[tokio::test]
+async fn paged_read_after_a_huge_skipped_line_stays_bounded() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("huge-line.txt");
+    // One ~4 MiB line (far more than the 8 KiB scan chunk), then a short page.
+    let mut content = vec![b'x'; 4 * 1024 * 1024];
+    content.extend_from_slice(b"\ntarget\n");
+    tokio::fs::write(&target, &content).await.unwrap();
+    let path = target.to_str().unwrap();
+    let backend = LocalBackend::default();
+
+    assert_eq!(
+        backend.read_file(path, Some(1), Some(1)).await.unwrap(),
+        "target"
+    );
+    // The huge line itself still reads back intact through the paged path.
+    let first = backend.read_file(path, Some(0), Some(1)).await.unwrap();
+    assert_eq!(first.len(), 4 * 1024 * 1024);
+
+    // Through the counting seam: skipping the huge line pulls its bytes once
+    // (scanning is unavoidable) but never accumulates them in memory.
+    let file = tokio::fs::File::open(&target).await.unwrap();
+    let mut counting = CountingReader {
+        inner: file,
+        bytes_pulled: 0,
+    };
+    let page = read_paged_page(BufReader::new(&mut counting), 1, 1, path)
+        .await
+        .unwrap();
+    assert_eq!(page, "target");
+    assert!(counting.bytes_pulled < 5 * 1024 * 1024);
+}
+
+/// The skip scan crosses 8 KiB chunk boundaries: skips landing inside, at,
+/// and across chunks must all return the exact expected line.
+#[tokio::test]
+async fn paged_read_skip_scan_handles_chunk_boundaries() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("boundaries.txt");
+    // 1000 lines of exactly 100 bytes: cumulative offsets cross the 8 KiB
+    // scan chunk at skip 82 and every multiple after it.
+    let mut content = Vec::new();
+    for i in 0..1000u32 {
+        let line = format!("line{i}:");
+        content.extend_from_slice(line.as_bytes());
+        content.extend_from_slice(&vec![b'.'; 100 - line.len() - 1]);
+        content.push(b'\n');
+    }
+    tokio::fs::write(&target, &content).await.unwrap();
+    let path = target.to_str().unwrap();
+    let backend = LocalBackend::default();
+
+    for skip in [0usize, 81, 82, 83, 163, 164, 819, 999] {
+        let head = format!("line{skip}:");
+        let expected = format!("{head}{}", ".".repeat(100 - head.len() - 1));
+        assert_eq!(
+            backend
+                .read_file(path, Some(skip as u64), Some(1))
+                .await
+                .unwrap(),
+            expected,
+            "skip {skip} returned the wrong line"
+        );
+    }
+    // Skip past EOF still returns empty, and a multi-line page across a chunk
+    // boundary stays exact.
+    assert_eq!(
+        backend.read_file(path, Some(1000), Some(1)).await.unwrap(),
+        ""
+    );
+    let page = backend.read_file(path, Some(80), Some(5)).await.unwrap();
+    let expected: Vec<String> = (80..85)
+        .map(|i| {
+            let head = format!("line{i}:");
+            format!("{head}{}", ".".repeat(100 - head.len() - 1))
+        })
+        .collect();
+    assert_eq!(page, expected.join("\n"));
+}
+
 #[tokio::test]
 async fn local_read_error_identifies_the_missing_fixture() {
     let directory = tempdir().unwrap();

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1019,51 +1019,7 @@ impl TerminalBackend for LocalBackend {
         let file = tokio::fs::File::open(&resolved)
             .await
             .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
-        let mut reader = BufReader::new(file);
-
-        if count == 0 {
-            return Ok(String::new());
-        }
-
-        // Skip the first `start` lines by reading and discarding line terminators.
-        let mut discard = Vec::new();
-        for _ in 0..start {
-            discard.clear();
-            let bytes_read = reader
-                .read_until(b'\n', &mut discard)
-                .await
-                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
-            if bytes_read == 0 {
-                // Reached EOF before skipping `start` lines.
-                return Ok(String::new());
-            }
-        }
-
-        // Read at most `count` lines.
-        let mut lines = Vec::new();
-        let mut buf = Vec::new();
-        while lines.len() < count {
-            buf.clear();
-            let bytes_read = reader
-                .read_until(b'\n', &mut buf)
-                .await
-                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
-            if bytes_read == 0 {
-                break;
-            }
-            // Strip trailing \n then one trailing \r (matches str::lines() CRLF semantics).
-            if buf.last() == Some(&b'\n') {
-                buf.pop();
-                if buf.last() == Some(&b'\r') {
-                    buf.pop();
-                }
-            }
-            let line = String::from_utf8(std::mem::take(&mut buf))
-                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
-            lines.push(line);
-        }
-
-        Ok(lines.join("\n"))
+        read_paged_page(BufReader::new(file), start, count, path).await
     }
 
     async fn write_file(&self, path: &str, content: &str) -> Result<(), AgentError> {
@@ -1382,6 +1338,102 @@ impl TerminalBackend for LocalBackend {
             "closed": closed
         }))
     }
+}
+
+/// Skip-scan chunk size for paged reads. Skipped bytes are consumed in fixed
+/// chunks and never accumulated, so one gigantic skipped line cannot inflate
+/// peak memory: skipping a 1 GiB line for a tiny page must not cost 1 GiB.
+const PAGED_SKIP_CHUNK: usize = 8 * 1024;
+
+fn paged_read_error(path: &str, error: impl std::fmt::Display) -> AgentError {
+    AgentError::Io(format!("Failed to read file '{path}': {error}"))
+}
+
+/// Streams at most `count` lines from `reader` after skipping the first
+/// `start` lines, joined with `\n`.
+///
+/// Peak memory is the returned page plus one scan chunk: skipped lines are
+/// scanned in fixed-size chunks and discarded instead of being accumulated,
+/// and only the bytes of the first kept line that the final scan chunk
+/// already read are carried into the page loop.
+async fn read_paged_page<R>(
+    mut reader: R,
+    start: usize,
+    count: usize,
+    path: &str,
+) -> Result<String, AgentError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    if count == 0 {
+        return Ok(String::new());
+    }
+
+    // Bytes of the first kept line that the skip scan already read.
+    let mut pending = Vec::new();
+    if start > 0 {
+        let mut chunk = vec![0u8; PAGED_SKIP_CHUNK];
+        let mut skipped = 0usize;
+        while skipped < start {
+            let read = reader
+                .read(&mut chunk)
+                .await
+                .map_err(|error| paged_read_error(path, error))?;
+            if read == 0 {
+                // Reached EOF before skipping `start` lines.
+                return Ok(String::new());
+            }
+            let mut boundary = None;
+            for (index, byte) in chunk[..read].iter().enumerate() {
+                if *byte != b'\n' {
+                    continue;
+                }
+                if skipped + 1 == start {
+                    boundary = Some(index + 1);
+                    break;
+                }
+                skipped += 1;
+            }
+            if let Some(boundary) = boundary {
+                pending.extend_from_slice(&chunk[boundary..read]);
+                break;
+            }
+        }
+    }
+
+    // Read at most `count` lines, reusing one buffer across lines.
+    let mut lines: Vec<String> = Vec::new();
+    let mut buf = pending;
+    while lines.len() < count {
+        if !buf.contains(&b'\n') {
+            let read = reader
+                .read_until(b'\n', &mut buf)
+                .await
+                .map_err(|error| paged_read_error(path, error))?;
+            if read == 0 && buf.is_empty() {
+                break; // EOF with nothing buffered: no more lines.
+            }
+            // Any other EOF leaves an unterminated final line in buf: fall
+            // through and emit it.
+        }
+        // Emit the first line in the buffer, keeping any remainder for later.
+        let (mut line, rest, terminated) = match buf.iter().position(|byte| *byte == b'\n') {
+            Some(end) => {
+                let rest = buf[end + 1..].to_vec();
+                buf.truncate(end);
+                (std::mem::take(&mut buf), rest, true)
+            }
+            None => (std::mem::take(&mut buf), Vec::new(), false),
+        };
+        // Strip one trailing \r only on \n-terminated lines, which matches
+        // str::lines() CRLF semantics; an unterminated final line keeps it.
+        if terminated && line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        lines.push(String::from_utf8(line).map_err(|error| paged_read_error(path, error))?);
+        buf = rest;
+    }
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]
