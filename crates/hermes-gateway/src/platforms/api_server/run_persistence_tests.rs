@@ -314,6 +314,32 @@ fn failed_bounded_persistence_preserves_in_memory_runs() {
     );
 }
 
+#[test]
+fn failed_bounded_persistence_after_eviction_preserves_in_memory_runs() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let mut store = RunStore::with_limits(2, Some(destination));
+    store.insert(make_record("r1", "completed"));
+    store.insert(make_record("r2", "completed"));
+
+    let mut one_record = store.clone();
+    one_record.evict_one();
+    let cap = one_record.encode_snapshot().unwrap().len() as u64;
+    assert!(cap < store.encode_snapshot().unwrap().len() as u64);
+
+    store.persist_with_cap(cap);
+
+    assert!(
+        store.get("r1").is_some(),
+        "r1 was evicted before the failed write"
+    );
+    assert!(
+        store.get("r2").is_some(),
+        "r2 was evicted before the failed write"
+    );
+}
+
 fn make_test_runtime(dir: &Path) -> ApiServerRuntime {
     ApiServerRuntime {
         mailbox: Arc::new(RwLock::new(ResponseMailbox::default())),
