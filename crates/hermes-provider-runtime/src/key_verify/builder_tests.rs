@@ -363,3 +363,39 @@ async fn minimax_key_test_without_an_address_uses_the_documented_host() {
         assert!(result.message.contains(host), "{provider}");
     }
 }
+
+#[tokio::test]
+async fn default_url_path_case_requires_custom_opt_in() {
+    let result = verify_api_key(&ApiKeyVerificationRequest {
+        provider: "qwen".to_string(),
+        api_key: "sk-test".to_string(),
+        model: Some("qwen-test".to_string()),
+        base_url: Some("https://dashscope-intl.aliyuncs.com/compatible-mode/V1".to_string()),
+        allow_custom_base_url: false,
+        timeout_seconds: Some(1),
+        cloud_escalation: CloudEscalationPolicy::Never,
+    })
+    .await;
+
+    assert_eq!(result.status, ApiKeyVerificationStatus::InvalidInput);
+    assert!(result
+        .message
+        .contains("Custom base_url requires explicit opt-in"));
+}
+
+#[test]
+fn default_endpoint_comparison_uses_url_component_semantics() {
+    let default = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+    assert!(super::is_default_endpoint(
+        default,
+        "HTTPS://DASHSCOPE-INTL.ALIYUNCS.COM/compatible-mode/v1"
+    ));
+    assert!(!super::is_default_endpoint(
+        default,
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/V1"
+    ));
+    assert!(!super::is_default_endpoint(
+        default,
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1?mode=1"
+    ));
+}
