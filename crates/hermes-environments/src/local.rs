@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1004,22 +1004,66 @@ impl TerminalBackend for LocalBackend {
         limit: Option<u64>,
     ) -> Result<String, AgentError> {
         let resolved = resolve_path(path)?;
-        let content = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
 
+        // Unpaged fast path: read the whole file, preserving byte-exact semantics.
         if offset.is_none() && limit.is_none() {
-            return Ok(content);
+            return tokio::fs::read_to_string(&resolved)
+                .await
+                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)));
         }
 
         let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
         let count = usize::try_from(limit.unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
-        Ok(content
-            .lines()
-            .skip(start)
-            .take(count)
-            .collect::<Vec<_>>()
-            .join("\n"))
+
+        // Paged path: stream line-by-line so peak memory is O(page lines), not O(file size).
+        let file = tokio::fs::File::open(&resolved)
+            .await
+            .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
+        let mut reader = BufReader::new(file);
+
+        if count == 0 {
+            return Ok(String::new());
+        }
+
+        // Skip the first `start` lines by reading and discarding line terminators.
+        let mut discard = Vec::new();
+        for _ in 0..start {
+            discard.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut discard)
+                .await
+                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
+            if bytes_read == 0 {
+                // Reached EOF before skipping `start` lines.
+                return Ok(String::new());
+            }
+        }
+
+        // Read at most `count` lines.
+        let mut lines = Vec::new();
+        let mut buf = Vec::new();
+        while lines.len() < count {
+            buf.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut buf)
+                .await
+                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
+            if bytes_read == 0 {
+                break;
+            }
+            // Strip trailing \n then one trailing \r (matches str::lines() CRLF semantics).
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            let line = String::from_utf8(std::mem::take(&mut buf))
+                .map_err(|e| AgentError::Io(format!("Failed to read file '{}': {}", path, e)))?;
+            lines.push(line);
+        }
+
+        Ok(lines.join("\n"))
     }
 
     async fn write_file(&self, path: &str, content: &str) -> Result<(), AgentError> {

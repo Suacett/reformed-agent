@@ -977,8 +977,67 @@ async fn paged_reads_preserve_blank_lines_and_accept_extreme_bounds() {
         );
     }
 
+    // With streaming paged reads, invalid UTF-8 beyond the requested page no longer fails.
+    // "valid\n\xff" has line 1 = "valid" (valid UTF-8) and line 2 = "\xff" (invalid).
+    // Reading only line 1 (offset=None→0, limit=1) succeeds.
     tokio::fs::write(&target, b"valid\n\xff").await.unwrap();
-    assert!(backend.read_file(path, None, Some(1)).await.is_err());
+    assert_eq!(
+        backend.read_file(path, None, Some(1)).await.unwrap(),
+        "valid"
+    );
+    // Unpaged whole-file read still validates the entire file.
+    assert!(backend.read_file(path, None, None).await.is_err());
+    // Invalid byte inside the requested page still fails.
+    assert!(backend.read_file(path, Some(0), Some(2)).await.is_err());
+}
+
+/// Regression test for #1897: paged reads must not allocate the whole file.
+/// A large file with invalid UTF-8 deep inside proves the tail is never decoded.
+#[tokio::test]
+async fn paged_read_does_not_allocate_whole_file() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("large.txt");
+    let backend = LocalBackend::default();
+
+    // Build a fixture: 1000 valid lines, then a region of invalid UTF-8,
+    // then more valid lines. If the whole file were read, the invalid bytes
+    // would cause a decode error even when reading only the first page.
+    let mut content = Vec::new();
+    for i in 0..1000u32 {
+        content.extend_from_slice(format!("line{i}\n").as_bytes());
+    }
+    // Inject invalid UTF-8 at ~line 500 (well within the file, beyond page 1).
+    for i in 0..500u32 {
+        content.extend_from_slice(format!("garbage{i}\n").as_bytes());
+    }
+    content.push(0xff); // single invalid byte
+    content.push(b'\n'); // terminator so it forms its own line
+    for i in 0..500u32 {
+        content.extend_from_slice(format!("tail{i}\n").as_bytes());
+    }
+    tokio::fs::write(&target, &content).await.unwrap();
+    let path = target.to_str().unwrap();
+
+    // Read first line: must succeed despite invalid bytes 500+ lines later.
+    let first = backend.read_file(path, Some(0), Some(1)).await.unwrap();
+    assert_eq!(first, "line0");
+
+    // Read a line past the garbage region: must succeed.
+    let mid = backend.read_file(path, Some(1501), Some(1)).await.unwrap();
+    assert_eq!(mid, "tail0");
+
+    // Read the invalid-byte line itself: must fail (decode error inside the page).
+    // Line 1500 is the 0xff byte (0-indexed: lines 0-999 = line0..line999,
+    // lines 1000-1499 = garbage0..garbage499, line 1500 = \xff, lines 1501+ = tail0+).
+    assert!(backend.read_file(path, Some(1500), Some(1)).await.is_err());
+
+    // Read a page near EOF: proves skip works at scale.
+    // Lines: 0-999 (line0-999), 1000-1499 (garbage0-499), 1500 (\xff), 1501-2000 (tail0-499).
+    let near_end = backend.read_file(path, Some(2000), Some(1)).await.unwrap();
+    assert_eq!(near_end, "tail499");
+
+    // Unpaged read of the whole file still fails (whole-file validation preserved).
+    assert!(backend.read_file(path, None, None).await.is_err());
 }
 
 #[tokio::test]
