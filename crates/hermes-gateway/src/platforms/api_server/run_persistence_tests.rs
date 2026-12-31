@@ -291,6 +291,29 @@ fn run_store_preserves_unusable_files_and_checks_exact_size_bounds() {
     }
 }
 
+#[test]
+fn failed_bounded_persistence_preserves_in_memory_runs() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let mut store = RunStore::with_limits(2, Some(destination));
+    store.insert(make_record("r1", "completed"));
+    store.insert(make_record("r2", "completed"));
+    assert!(store.get("r1").is_some());
+    assert!(store.get("r2").is_some());
+
+    store.persist_with_cap(1);
+
+    assert!(
+        store.get("r1").is_some(),
+        "r1 was evicted by a failed write"
+    );
+    assert!(
+        store.get("r2").is_some(),
+        "r2 was evicted by a failed write"
+    );
+}
+
 fn make_test_runtime(dir: &Path) -> ApiServerRuntime {
     ApiServerRuntime {
         mailbox: Arc::new(RwLock::new(ResponseMailbox::default())),
