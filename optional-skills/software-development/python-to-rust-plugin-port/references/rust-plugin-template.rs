@@ -47,10 +47,16 @@ impl ToolHandler for ExampleTool {
     }
 
     fn schema(&self) -> ToolSchema {
+        let parameters = JsonSchema::object(
+            [("text".to_string(), serde_json::json!({"type": "string"}))]
+                .into_iter()
+                .collect(),
+            vec!["text".to_string()],
+        );
         ToolSchema::new(
             "example_echo",
             "Return the supplied text with an echo prefix",
-            JsonSchema::new("object"),
+            parameters,
         )
     }
 }
@@ -75,6 +81,16 @@ mod tests {
         assert_eq!(tools.len(), 1);
         let (schema, handler) = &tools[0];
         assert_eq!(schema.name, "example_echo");
+        assert_eq!(schema.parameters.schema_type.as_deref(), Some("object"));
+        let properties = schema.parameters.properties.as_ref().unwrap();
+        assert_eq!(
+            properties
+                .get("text")
+                .and_then(|value| value.get("type"))
+                .and_then(Value::as_str),
+            Some("string")
+        );
+        assert_eq!(schema.parameters.required, Some(vec!["text".to_string()]));
 
         let result = handler
             .execute(serde_json::json!({"text": "hello"}))
