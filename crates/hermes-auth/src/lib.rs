@@ -107,7 +107,7 @@ impl FileTokenStore {
         path: &Path,
         vault: Option<Arc<dyn store_key::KeyVault>>,
     ) -> Result<Self, AgentError> {
-        let path = store_key::resolved_store_path(path);
+        let path = path.to_path_buf();
         let key = store_key::load(&path, vault).await?;
         let (initial, migrate_legacy) = load_token_cache(&path, &key).await?;
         register_secrets(&initial);
@@ -842,6 +842,31 @@ mod tests {
                 Some("super-secret-token".to_string())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_token_store_rechecks_linked_target_before_saving() {
+        let dir = tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let real = vault.join("tokens.json");
+        std::fs::create_dir_all(&vault).unwrap();
+        let link = dir.path().join("tokens.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let store = FileTokenStore::open(&link, None).await.unwrap();
+        store
+            .upsert(sample_credential("openai", "before-unmount"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&vault).unwrap();
+
+        let result = store
+            .upsert(sample_credential("anthropic", "after-unmount"))
+            .await;
+        assert!(result.is_err());
+        assert!(!vault.exists(), "the target folder was recreated");
+        assert!(link.is_symlink(), "the token store link was replaced");
     }
 
     #[cfg(unix)]

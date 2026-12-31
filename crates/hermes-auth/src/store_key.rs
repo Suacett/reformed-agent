@@ -173,6 +173,7 @@ pub(crate) async fn load(
     if let Ok(raw) = std::env::var(TOKEN_STORE_KEY_ENV) {
         return decode_store_key(raw.trim());
     }
+    let original = store.to_path_buf();
     let resolved = resolved_store_path(store);
     let store = resolved.as_path();
     let in_use = match &vault {
@@ -191,8 +192,25 @@ pub(crate) async fn load(
             }
         }
     }
+    if !in_use && is_linked_store(&original) {
+        let legacy_key_path = original.with_extension("key");
+        if let Some(key) = read_key_file(&legacy_key_path)? {
+            let legacy_entry = legacy_entry_name(&original);
+            let no_legacy_entry = match vault.as_ref() {
+                Some(vault) => matches!(vault.get(&legacy_entry), Ok(None)),
+                None => true,
+            };
+            let no_target_entry = match vault.as_ref() {
+                Some(vault) => matches!(vault.get(&entry_name(&resolved)), Ok(None)),
+                None => true,
+            };
+            if no_legacy_entry && no_target_entry {
+                return Ok(key);
+            }
+        }
+    }
     let lock = lock_store_file(store).await?;
-    let store = store.to_path_buf();
+    let store = original;
     // The lock goes with the lookup: if this future is dropped, the lookup still runs to its end,
     // and nothing else may open the store until it has.
     let resolved = tokio::task::spawn_blocking(move || {
@@ -272,15 +290,54 @@ pub(crate) fn resolved_store_path(store: &Path) -> PathBuf {
     }
 }
 
-/// The credential-store entry for the store at `store`: a digest of its full path, so 2
-/// profiles or installations never share an entry and one store always finds its own.
-pub(crate) fn entry_name(store: &Path) -> String {
-    let full = resolved_store_path(store);
+fn is_linked_store(store: &Path) -> bool {
+    hermes_config::resolve_symlink_target(store) != store
+}
+
+fn entry_digest(full: &Path) -> String {
     let digest = Sha256::digest(full.as_os_str().as_encoded_bytes());
     digest.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex
     })
+}
+
+/// The credential-store entry for the store at `store`: a digest of its full path, so 2
+/// profiles or installations never share an entry and one store always finds its own.
+pub(crate) fn entry_name(store: &Path) -> String {
+    entry_digest(&resolved_store_path(store))
+}
+
+/// The entry used before a store path was resolved through a symbolic link.
+pub(crate) fn legacy_entry_name(store: &Path) -> String {
+    let parent = store.parent().filter(|p| !p.as_os_str().is_empty());
+    let full: PathBuf = match (parent.map(std::fs::canonicalize), store.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => std::path::absolute(store).unwrap_or_else(|_| store.to_path_buf()),
+    };
+    entry_digest(&full)
+}
+
+struct KeyLocations {
+    key_path: PathBuf,
+    entry: String,
+}
+
+impl KeyLocations {
+    fn target(store: &Path) -> Self {
+        let resolved = resolved_store_path(store);
+        Self {
+            key_path: resolved.with_extension("key"),
+            entry: entry_digest(&resolved),
+        }
+    }
+
+    fn legacy(store: &Path) -> Self {
+        Self {
+            key_path: store.with_extension("key"),
+            entry: legacy_entry_name(store),
+        }
+    }
 }
 
 /// Finds or creates the key for `store`, in the place the setting keeps it: the credential store
@@ -305,14 +362,48 @@ pub(crate) fn resolve_with(
     in_use: bool,
     write_file: WriteKeyFile,
 ) -> Result<ResolvedKey, AgentError> {
-    let resolved = resolved_store_path(store);
-    let store = resolved.as_path();
-    let key_path = store.with_extension("key");
-    let file_key = read_key_file(&key_path)?;
+    let original = store.to_path_buf();
+    let target = KeyLocations::target(store);
+    let result = resolve_with_locations(&original, vault, in_use, write_file, &target);
+    if !is_linked_store(store) || !matches!(&result, Err(AgentError::AuthFailed(_))) {
+        return result;
+    }
+
+    // Do not overwrite a target key that already exists. A legacy key is a fallback for
+    // stores created before link paths were resolved, not a replacement for a target key.
+    let target_empty = match read_key_file(&target.key_path) {
+        Ok(None) => match vault {
+            Some(vault) => matches!(vault.get(&target.entry), Ok(None)),
+            None => true,
+        },
+        _ => false,
+    };
+    if !target_empty {
+        return result;
+    }
+
+    let legacy = KeyLocations::legacy(store);
+    match resolve_with_locations(store, vault, in_use, write_file, &legacy) {
+        Ok(legacy_key) => {
+            migrate_legacy_key(vault, in_use, write_file, &legacy, &target, legacy_key)
+        }
+        Err(_) => result,
+    }
+}
+
+fn resolve_with_locations(
+    store: &Path,
+    vault: Option<&dyn KeyVault>,
+    in_use: bool,
+    write_file: WriteKeyFile,
+    locations: &KeyLocations,
+) -> Result<ResolvedKey, AgentError> {
+    let key_path = &locations.key_path;
+    let file_key = read_key_file(key_path)?;
     let mut notices = Vec::new();
-    let entry = entry_name(store);
+    let entry = &locations.entry;
     let stored = match vault {
-        Some(vault) => vault.get(&entry).and_then(|value| {
+        Some(vault) => vault.get(entry).and_then(|value| {
             value
                 .map(|raw| {
                     decode_store_key(raw.trim()).map_err(|_| {
@@ -325,8 +416,8 @@ pub(crate) fn resolve_with(
     };
     let places = Places {
         vault,
-        entry: &entry,
-        key_path: &key_path,
+        entry,
+        key_path,
         in_use,
         write_file,
     };
@@ -335,29 +426,29 @@ pub(crate) fn resolve_with(
         // Not in use, the credential store is only looked at: what it says cannot stop the file.
         (Err(reason), false) => {
             if file_key.is_none() {
-                refuse_if_sealed(store, &key_path, &unreadable(&reason))?;
+                refuse_if_sealed(store, key_path, &unreadable(&reason))?;
             }
             None
         }
         (Err(reason), true) => {
-            let key = file_key_or_new(store, &key_path, file_key, &unreadable(&reason))?;
+            let key = file_key_or_new(store, key_path, file_key, &unreadable(&reason))?;
             notices.push(Notice::Fallback(reason));
             return Ok(ResolvedKey { key, notices });
         }
     };
     let key = match (stored, file_key) {
         (None, None) => {
-            refuse_if_sealed(store, &key_path, &no_key_anywhere(vault.is_some()))?;
+            refuse_if_sealed(store, key_path, &no_key_anywhere(vault.is_some()))?;
             let key: StoreKey = rand::random();
             let mut in_file = !in_use;
             if let (true, Some(vault)) = (in_use, vault) {
-                if let Err(reason) = store_and_confirm(vault, &entry, &key) {
+                if let Err(reason) = store_and_confirm(vault, entry, &key) {
                     notices.push(Notice::Fallback(reason));
                     in_file = true;
                 }
             }
             if in_file {
-                write_key_file(&key_path, &key)?;
+                write_key_file(key_path, &key)?;
             }
             return Ok(ResolvedKey { key, notices });
         }
@@ -377,6 +468,60 @@ pub(crate) fn resolve_with(
     };
     places.settle(key, stored, file_key, &mut notices);
     Ok(ResolvedKey { key, notices })
+}
+
+fn migrate_legacy_key(
+    vault: Option<&dyn KeyVault>,
+    in_use: bool,
+    write_file: WriteKeyFile,
+    legacy: &KeyLocations,
+    target: &KeyLocations,
+    mut resolved: ResolvedKey,
+) -> Result<ResolvedKey, AgentError> {
+    let key = resolved.key;
+    let places = Places {
+        vault,
+        entry: &target.entry,
+        key_path: &target.key_path,
+        in_use,
+        write_file,
+    };
+    places.settle(key, None, None, &mut resolved.notices);
+
+    let target_key = if in_use {
+        match vault {
+            Some(vault) => match vault.get(&target.entry) {
+                Ok(Some(raw)) => decode_store_key(raw.trim()).ok(),
+                _ => None,
+            },
+            None => None,
+        }
+    } else {
+        read_key_file(&target.key_path).ok().flatten()
+    };
+    if target_key != Some(key) {
+        return Ok(resolved);
+    }
+
+    if let Ok(Some(file_key)) = read_key_file(&legacy.key_path) {
+        if file_key == key {
+            if let Err(error) = std::fs::remove_file(&legacy.key_path) {
+                resolved
+                    .notices
+                    .push(Notice::KeyFileKept(error.to_string()));
+            }
+        }
+    }
+    if let Some(vault) = vault {
+        if let Ok(Some(raw)) = vault.get(&legacy.entry) {
+            if decode_store_key(raw.trim()).ok() == Some(key) {
+                if let Err(error) = vault.delete(&legacy.entry) {
+                    resolved.notices.push(Notice::EntryKept(error));
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// Where a key can live, and which of the 2 places the setting uses.
