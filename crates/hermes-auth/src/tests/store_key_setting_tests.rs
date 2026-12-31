@@ -61,6 +61,22 @@ fn each_store_has_its_own_credential_store_entry() {
     assert_eq!(store_key::entry_name(Path::new("")).len(), 64);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_store_reuses_the_real_stores_credential_store_key() {
+    let dir = tempdir().unwrap();
+    let real = sealed_store(dir.path(), &key(1));
+    let linked = dir.path().join("linked.json");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let vault = FakeVault::holding(&store_key::entry_name(&real), &b64(&key(1)));
+
+    let via_real = resolve(&real, &vault).unwrap();
+    let via_link = resolve(&linked, &vault).unwrap();
+
+    assert_eq!(via_real.key, key(1));
+    assert_eq!(via_link.key, key(1));
+}
+
 #[test]
 fn two_profiles_sharing_one_credential_store_keep_separate_keys() {
     let dir = tempdir().unwrap();

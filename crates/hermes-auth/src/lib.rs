@@ -107,7 +107,7 @@ impl FileTokenStore {
         path: &Path,
         vault: Option<Arc<dyn store_key::KeyVault>>,
     ) -> Result<Self, AgentError> {
-        let path = path.to_path_buf();
+        let path = store_key::resolved_store_path(path);
         let key = store_key::load(&path, vault).await?;
         let (initial, migrate_legacy) = load_token_cache(&path, &key).await?;
         register_secrets(&initial);
@@ -817,6 +817,31 @@ mod tests {
         assert!(serde_json::from_str::<TokenStoreEnvelope>(&raw).is_ok());
         let mode = std::fs::metadata(&real).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_token_store_reopens_a_symlinked_store_with_the_same_key() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("vault").join("tokens.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        let link = dir.path().join("tokens.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let store = FileTokenStore::open(&link, None).await.unwrap();
+        store
+            .upsert(sample_credential("openai", "super-secret-token"))
+            .await
+            .unwrap();
+        drop(store);
+
+        for path in [&real, &link] {
+            let reopened = FileTokenStore::open(path, None).await.unwrap();
+            assert_eq!(
+                reopened.get("openai").await.map(|c| c.access_token),
+                Some("super-secret-token".to_string())
+            );
+        }
     }
 
     #[cfg(unix)]

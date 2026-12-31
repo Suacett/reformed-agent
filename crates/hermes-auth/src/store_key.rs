@@ -173,6 +173,8 @@ pub(crate) async fn load(
     if let Ok(raw) = std::env::var(TOKEN_STORE_KEY_ENV) {
         return decode_store_key(raw.trim());
     }
+    let resolved = resolved_store_path(store);
+    let store = resolved.as_path();
     let in_use = match &vault {
         Some(vault) => credential_store_on(vault.on_by_default())?,
         None => false,
@@ -257,14 +259,23 @@ pub(crate) fn report(notices: &[Notice], fallback_reported: &AtomicBool) {
     }
 }
 
+/// Resolve the store path used for its key and lock. A link is followed even when its target does
+/// not exist yet, but a missing target folder keeps the original path so opening it cannot create
+/// a folder on an unmounted file system.
+pub(crate) fn resolved_store_path(store: &Path) -> PathBuf {
+    let target = hermes_config::resolve_credential_link_target(store)
+        .unwrap_or_else(|_| store.to_path_buf());
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    match (parent.map(std::fs::canonicalize), target.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => std::path::absolute(&target).unwrap_or(target),
+    }
+}
+
 /// The credential-store entry for the store at `store`: a digest of its full path, so 2
 /// profiles or installations never share an entry and one store always finds its own.
 pub(crate) fn entry_name(store: &Path) -> String {
-    let parent = store.parent().filter(|p| !p.as_os_str().is_empty());
-    let full: PathBuf = match (parent.map(std::fs::canonicalize), store.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => std::path::absolute(store).unwrap_or_else(|_| store.to_path_buf()),
-    };
+    let full = resolved_store_path(store);
     let digest = Sha256::digest(full.as_os_str().as_encoded_bytes());
     digest.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
@@ -294,6 +305,8 @@ pub(crate) fn resolve_with(
     in_use: bool,
     write_file: WriteKeyFile,
 ) -> Result<ResolvedKey, AgentError> {
+    let resolved = resolved_store_path(store);
+    let store = resolved.as_path();
     let key_path = store.with_extension("key");
     let file_key = read_key_file(&key_path)?;
     let mut notices = Vec::new();
