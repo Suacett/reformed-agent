@@ -679,6 +679,40 @@ fn test_rewrite_compound_background_command_sub_depth_balance() {
     );
 }
 
+#[test]
+fn test_rewrite_compound_background_reserved_word_positions() {
+    // Reserved words are recognized only in shell reserved-word positions.
+    let reserved_word_argument =
+        r#"echo "$(case x in y) echo esac;; x) echo "foo && bar";; esac)" &"#;
+    assert_eq!(
+        rewrite_compound_background(reserved_word_argument),
+        reserved_word_argument
+    );
+    assert_eq!(
+        rewrite_compound_background(r#"echo "$(printf case)" && echo done &"#),
+        r#"echo "$(printf case)" && { echo done & }"#
+    );
+}
+
+#[test]
+fn test_rewrite_compound_background_expansion_word_parentheses() {
+    // Parentheses in a parameter-expansion word do not group the substitution.
+    assert_eq!(
+        rewrite_compound_background(r#"value=$(printf ${missing:-a(b}) && true &"#),
+        r#"value=$(printf ${missing:-a(b}) && { true & }"#
+    );
+}
+
+#[test]
+fn test_rewrite_compound_background_backtick_escape_decoding() {
+    // Backtick extraction removes one backslash before quote classification.
+    let backtick_escapes = r#"value="`printf %s \\'`" && true &"#;
+    assert_eq!(
+        rewrite_compound_background(backtick_escapes),
+        r#"value="`printf %s \\'`" && { true & }"#
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_foreground_process_group_avoids_fork_hook() {
