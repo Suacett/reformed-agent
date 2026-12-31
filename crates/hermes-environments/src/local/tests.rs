@@ -594,12 +594,22 @@ fn test_rewrite_compound_background_single_quote_backslash() {
     // not be rewritten.
     let unbalanced = "echo 'a\\'' && echo b &";
     assert_eq!(rewrite_compound_background(unbalanced), unbalanced);
+    // ANSI-C `$'...'` quotes process escapes: `\'` stays inside the string,
+    // so the `&&` within it is not top-level (bash prints "it's && data"
+    // then "done").
+    let ansi_c = "echo $'it\\'s && data' &";
+    assert_eq!(rewrite_compound_background(ansi_c), ansi_c);
+    // An ANSI-C string without escapes still rewrites normally.
+    assert_eq!(
+        rewrite_compound_background("echo $'foo' && bar &"),
+        "echo $'foo' && { bar & }"
+    );
 }
 
 #[test]
 fn test_rewrite_compound_background_command_sub_depth_balance() {
-    // $(...) inside double quotes must return command_sub_depth to 0 at the
-    // closing ), or later top-level operators are missed (verified: bash -c
+    // $(...) inside double quotes must pop its scan context at the closing
+    // ), or later top-level operators are missed (verified: bash -c
     // 'echo "a $(echo b) c" && echo done' runs both segments).
     assert_eq!(
         rewrite_compound_background("echo \"$(date)\" && sleep 1 &"),
@@ -614,6 +624,18 @@ fn test_rewrite_compound_background_command_sub_depth_balance() {
     assert_eq!(
         rewrite_compound_background("echo \"a)b\" && printf done &"),
         "echo \"a)b\" && { printf done & }"
+    );
+    // A literal ')' inside a string within a substitution stays inside: the
+    // '&&' is not top-level and the substitution's own ')' closes it (bash
+    // prints ")done").
+    let quoted_paren = "echo $(printf \")\" && echo done) &";
+    assert_eq!(rewrite_compound_background(quoted_paren), quoted_paren);
+    // The same literal ')' nested inside an outer double-quoted string
+    // (bash prints "x)y").
+    let nested_paren = "echo \"x$(printf \")\")y\" && printf done &";
+    assert_eq!(
+        rewrite_compound_background(nested_paren),
+        "echo \"x$(printf \")\")y\" && { printf done & }"
     );
     // Identity guard: with no top-level operator, nothing is rewritten.
     let no_top_operator = "printf '%s' \"$(printf a && printf b)\" &";

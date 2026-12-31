@@ -966,59 +966,99 @@ fn is_escaped(input: &str, idx: usize) -> bool {
     backslashes % 2 == 1
 }
 
+/// One quoting/grouping context. Context 0 is the command line itself; each
+/// `$(...)` pushes a fresh context so quotes and parentheses inside one
+/// substitution never leak into its parent, and a literal `)` inside a string
+/// within a substitution cannot close the substitution early.
+#[derive(Default)]
+struct ScanContext {
+    single: bool,
+    ansi_c: bool,
+    double: bool,
+    paren_depth: usize,
+}
+
 fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperator> {
     let mut last = None;
-    let mut single = false;
-    let mut double = false;
-    let mut paren_depth = 0usize;
-    let mut command_sub_depth = 0usize;
+    let mut contexts = vec![ScanContext::default()];
     let mut iter = line[..stop].char_indices().peekable();
 
     while let Some((idx, ch)) = iter.next() {
-        // Inside single quotes the shell does no escape processing: a
+        // Quote-state dispatch uses short-lived borrows: the match below
+        // pushes and pops contexts, so no borrow may span those.
+        // Inside plain single quotes the shell does no escape processing: a
         // backslash before the closing quote stays literal, so check the
         // quote state before the escape rule (Fixes #1922).
-        if single {
+        if contexts.last().expect("scan context").single {
             if ch == '\'' {
-                single = false;
+                contexts.last_mut().expect("scan context").single = false;
             }
             continue;
         }
+        // The escape rule applies everywhere else, including ANSI-C `$'...'`
+        // (where `\'` stays inside the string) and double quotes.
         if is_escaped(line, idx) {
             continue;
         }
-        if double {
+        if contexts.last().expect("scan context").ansi_c {
+            if ch == '\'' {
+                contexts.last_mut().expect("scan context").ansi_c = false;
+            }
+            continue;
+        }
+        if contexts.last().expect("scan context").double {
             if ch == '"' {
-                double = false;
+                contexts.last_mut().expect("scan context").double = false;
                 continue;
             }
             if ch == '$' && iter.peek().is_some_and(|(_, next)| *next == '(') {
-                command_sub_depth += 1;
+                contexts.push(ScanContext::default());
                 iter.next();
                 continue;
             }
-            // The ')' closing a $(...) inside double quotes must balance the
-            // depth here: the match arm below is unreachable while double is
-            // true (Fixes #1923). A literal ')' with no open substitution
-            // must not underflow.
-            if ch == ')' && command_sub_depth > 0 {
-                command_sub_depth -= 1;
-            }
+            // A `)` reached with this context's quotes open is inside its
+            // string, so it is literal; only the unquoted `)` below can close
+            // a substitution. The match arm handles that (Fixes #1923).
             continue;
         }
 
         match ch {
-            '\'' => single = true,
-            '"' => double = true,
+            '\'' => {
+                // `$'...'` is ANSI-C quoting: the escape rule above applies,
+                // so `\'` stays inside the string; a plain `'...'` closes at
+                // the first quote. A `\$` before the quote is an escaped
+                // dollar, so the quote is plain.
+                let ansi_c = idx > 0
+                    && line[..idx].ends_with('$')
+                    && !is_escaped(line, idx - 1);
+                if ansi_c {
+                    contexts.last_mut().expect("scan context").ansi_c = true;
+                } else {
+                    contexts.last_mut().expect("scan context").single = true;
+                }
+            }
+            '"' => contexts.last_mut().expect("scan context").double = true,
             '$' if iter.peek().is_some_and(|(_, next)| *next == '(') => {
-                command_sub_depth += 1;
+                contexts.push(ScanContext::default());
                 iter.next();
             }
-            '(' if command_sub_depth == 0 => paren_depth += 1,
-            ')' if command_sub_depth > 0 => command_sub_depth -= 1,
-            ')' if paren_depth > 0 => paren_depth -= 1,
-            ';' if paren_depth == 0 && command_sub_depth == 0 => last = None,
-            '|' if paren_depth == 0 && command_sub_depth == 0 => {
+            '(' if contexts.len() == 1 => {
+                contexts.last_mut().expect("scan context").paren_depth += 1;
+            }
+            ')' if contexts.len() > 1 => {
+                contexts.pop();
+            }
+            ')' if contexts.last().expect("scan context").paren_depth > 0 => {
+                contexts.last_mut().expect("scan context").paren_depth -= 1;
+            }
+            ';' if contexts.len() == 1
+                && contexts.last().expect("scan context").paren_depth == 0 =>
+            {
+                last = None;
+            }
+            '|' if contexts.len() == 1
+                && contexts.last().expect("scan context").paren_depth == 0 =>
+            {
                 if iter.peek().is_some_and(|(_, next)| *next == '|') {
                     iter.next();
                     last = Some(ChainOperator { end: idx + 2 });
@@ -1026,8 +1066,8 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
                     last = None;
                 }
             }
-            '&' if paren_depth == 0
-                && command_sub_depth == 0
+            '&' if contexts.len() == 1
+                && contexts.last().expect("scan context").paren_depth == 0
                 && iter.peek().is_some_and(|(_, next)| *next == '&') =>
             {
                 iter.next();
