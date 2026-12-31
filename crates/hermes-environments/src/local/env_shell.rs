@@ -1042,14 +1042,15 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
                 contexts.push(ScanContext::default());
                 iter.next();
             }
-            '(' if contexts.len() == 1 => {
-                contexts.last_mut().expect("scan context").paren_depth += 1;
+            // Grouping parens nest inside whichever context holds them; the
+            // substitution's own '(' was consumed by the push above, so its
+            // matching ')' arrives at paren_depth 0 and pops the context.
+            '(' => contexts.last_mut().expect("scan context").paren_depth += 1,
+            ')' if contexts.last().expect("scan context").paren_depth > 0 => {
+                contexts.last_mut().expect("scan context").paren_depth -= 1;
             }
             ')' if contexts.len() > 1 => {
                 contexts.pop();
-            }
-            ')' if contexts.last().expect("scan context").paren_depth > 0 => {
-                contexts.last_mut().expect("scan context").paren_depth -= 1;
             }
             ';' if contexts.len() == 1
                 && contexts.last().expect("scan context").paren_depth == 0 =>

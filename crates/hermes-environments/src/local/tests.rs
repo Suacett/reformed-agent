@@ -637,6 +637,11 @@ fn test_rewrite_compound_background_command_sub_depth_balance() {
         rewrite_compound_background(nested_paren),
         "echo \"x$(printf \")\")y\" && { printf done & }"
     );
+    // A nested subshell inside a double-quoted substitution keeps its own
+    // grouping: the inner ')' must not pop the substitution early, so the
+    // quoted '&&' stays inside (bash prints "x" then "foo && bar").
+    let nested_group = "echo \"$( (echo x) && echo \"foo && bar\")\" &";
+    assert_eq!(rewrite_compound_background(nested_group), nested_group);
     // Identity guard: with no top-level operator, nothing is rewritten.
     let no_top_operator = "printf '%s' \"$(printf a && printf b)\" &";
     assert_eq!(
