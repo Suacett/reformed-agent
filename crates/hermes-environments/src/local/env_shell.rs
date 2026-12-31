@@ -975,13 +975,16 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
     let mut iter = line[..stop].char_indices().peekable();
 
     while let Some((idx, ch)) = iter.next() {
-        if is_escaped(line, idx) {
-            continue;
-        }
+        // Inside single quotes the shell does no escape processing: a
+        // backslash before the closing quote stays literal, so check the
+        // quote state before the escape rule (Fixes #1922).
         if single {
             if ch == '\'' {
                 single = false;
             }
+            continue;
+        }
+        if is_escaped(line, idx) {
             continue;
         }
         if double {
@@ -992,6 +995,14 @@ fn last_top_level_chain_operator(line: &str, stop: usize) -> Option<ChainOperato
             if ch == '$' && iter.peek().is_some_and(|(_, next)| *next == '(') {
                 command_sub_depth += 1;
                 iter.next();
+                continue;
+            }
+            // The ')' closing a $(...) inside double quotes must balance the
+            // depth here: the match arm below is unreachable while double is
+            // true (Fixes #1923). A literal ')' with no open substitution
+            // must not underflow.
+            if ch == ')' && command_sub_depth > 0 {
+                command_sub_depth -= 1;
             }
             continue;
         }

@@ -576,6 +576,53 @@ fn compound_background_rewrite_only_wraps_top_level_chain_tails() {
     }
 }
 
+#[test]
+fn test_rewrite_compound_background_single_quote_backslash() {
+    // Inside single quotes the shell does no escape processing, so the
+    // backslash before the closing quote stays literal and closes it
+    // (verified: bash -c "echo 'foo\' && echo bar" prints foo\ then bar).
+    assert_eq!(
+        rewrite_compound_background("echo 'foo\\' && echo done &"),
+        "echo 'foo\\' && { echo done & }"
+    );
+    // An even backslash run already worked; keep it covered.
+    assert_eq!(
+        rewrite_compound_background("echo 'foo\\\\' && echo done &"),
+        "echo 'foo\\\\' && { echo done & }"
+    );
+    // A line whose quotes bash itself rejects (unterminated, EOF error) must
+    // not be rewritten.
+    let unbalanced = "echo 'a\\'' && echo b &";
+    assert_eq!(rewrite_compound_background(unbalanced), unbalanced);
+}
+
+#[test]
+fn test_rewrite_compound_background_command_sub_depth_balance() {
+    // $(...) inside double quotes must return command_sub_depth to 0 at the
+    // closing ), or later top-level operators are missed (verified: bash -c
+    // 'echo "a $(echo b) c" && echo done' runs both segments).
+    assert_eq!(
+        rewrite_compound_background("echo \"$(date)\" && sleep 1 &"),
+        "echo \"$(date)\" && { sleep 1 & }"
+    );
+    // Nested substitutions inside double quotes balance too.
+    assert_eq!(
+        rewrite_compound_background("echo \"$(echo \"$(echo inner)\")\" && echo done &"),
+        "echo \"$(echo \"$(echo inner)\")\" && { echo done & }"
+    );
+    // A literal ) inside double quotes must not underflow the depth.
+    assert_eq!(
+        rewrite_compound_background("echo \"a)b\" && printf done &"),
+        "echo \"a)b\" && { printf done & }"
+    );
+    // Identity guard: with no top-level operator, nothing is rewritten.
+    let no_top_operator = "printf '%s' \"$(printf a && printf b)\" &";
+    assert_eq!(
+        rewrite_compound_background(no_top_operator),
+        no_top_operator
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_foreground_process_group_avoids_fork_hook() {
