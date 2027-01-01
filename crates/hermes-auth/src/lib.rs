@@ -92,6 +92,7 @@ pub fn generate_pkce_pair() -> PkcePair {
 #[derive(Clone)]
 pub struct FileTokenStore {
     path: PathBuf,
+    target: PathBuf,
     key: Arc<[u8; TOKEN_STORE_KEY_BYTES]>,
     cache: Arc<RwLock<TokenCache>>,
 }
@@ -108,11 +109,13 @@ impl FileTokenStore {
         vault: Option<Arc<dyn store_key::KeyVault>>,
     ) -> Result<Self, AgentError> {
         let path = path.to_path_buf();
+        let target = store_key::write_target(&path)?;
         let key = store_key::load(&path, vault).await?;
-        let (initial, migrate_legacy) = load_token_cache(&path, &key).await?;
+        let (initial, migrate_legacy) = load_token_cache(&target, &key).await?;
         register_secrets(&initial);
         let store = Self {
             path,
+            target,
             key: Arc::new(key),
             cache: Arc::new(RwLock::new(initial)),
         };
@@ -145,12 +148,19 @@ impl FileTokenStore {
     /// the agent's OAuth refresh takes (`tokens.json.lock` beside the resolved store), so a token
     /// another process saved since this store was opened is kept.
     async fn update(&self, change: impl FnOnce(&mut TokenCache)) -> Result<(), AgentError> {
-        let _lock = lock_store_file(&self.path).await?;
-        let (mut current, _) = load_token_cache(&self.path, &self.key).await?;
+        self.check_target()?;
+        let _lock = if store_key::is_linked_store(&self.path) {
+            lock_resolved_store(&self.target).await?
+        } else {
+            lock_store_file(&self.target).await?
+        };
+        self.check_target()?;
+        let (mut current, _) = load_token_cache(&self.target, &self.key).await?;
         change(&mut current);
         register_secrets(&current);
+        self.flush(&current).await?;
         *self.cache.write().await = current;
-        self.flush().await
+        Ok(())
     }
 
     pub async fn list_providers(&self) -> Vec<String> {
@@ -159,13 +169,27 @@ impl FileTokenStore {
         providers
     }
 
-    async fn flush(&self) -> Result<(), AgentError> {
-        let content = {
-            let cache = self.cache.read().await;
-            let envelope = encrypt_token_cache(&self.key, &cache)?;
-            serde_json::to_vec_pretty(&envelope).map_err(|e| AgentError::Config(e.to_string()))?
-        };
-        write_file_private(&self.path, &content).await
+    fn check_target(&self) -> Result<(), AgentError> {
+        if store_key::write_target(&self.path)? != self.target {
+            return Err(AgentError::Config(
+                "Token store link changed. Reopen the store before saving.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn flush(&self, cache: &TokenCache) -> Result<(), AgentError> {
+        let envelope = encrypt_token_cache(&self.key, cache)?;
+        let content =
+            serde_json::to_vec_pretty(&envelope).map_err(|e| AgentError::Config(e.to_string()))?;
+        self.check_target()?;
+        let target = self.target.clone();
+        tokio::task::spawn_blocking(move || {
+            hermes_config::atomic_write_owner_only_in_existing_dir(&target, &content)
+        })
+        .await
+        .map_err(|e| AgentError::Io(e.to_string()))?
+        .map_err(|e| AgentError::Io(e.to_string()))
     }
 }
 
@@ -795,6 +819,10 @@ mod tests {
 
     #[path = "store_key_setting_tests.rs"]
     mod store_key_setting_tests;
+
+    #[cfg(unix)]
+    #[path = "linked_store_tests.rs"]
+    mod linked_store_tests;
 
     #[cfg(unix)]
     #[tokio::test]

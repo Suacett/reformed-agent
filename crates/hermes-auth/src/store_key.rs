@@ -188,6 +188,13 @@ pub(crate) async fn load(
             let entry = entry_name(store);
             let left_behind = |vault: &Arc<dyn KeyVault>| matches!(vault.get(&entry), Ok(Some(_)));
             if !vault.as_ref().is_some_and(left_behind) {
+                if is_linked_store(&original) {
+                    let legacy = KeyLocations::legacy(&original);
+                    return Ok(
+                        opening_legacy_key(&original, &legacy, vault.as_deref(), Some(key))
+                            .unwrap_or(key),
+                    );
+                }
                 return Ok(key);
             }
         }
@@ -283,14 +290,38 @@ pub(crate) fn report(notices: &[Notice], fallback_reported: &AtomicBool) {
 pub(crate) fn resolved_store_path(store: &Path) -> PathBuf {
     let target = hermes_config::resolve_credential_link_target(store)
         .unwrap_or_else(|_| store.to_path_buf());
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
-    match (parent.map(std::fs::canonicalize), target.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => std::path::absolute(&target).unwrap_or(target),
-    }
+    full_store_path(&target)
 }
 
-fn is_linked_store(store: &Path) -> bool {
+// Pin the directory used for key lookup, including links in parent directories.
+pub(super) fn write_target(store: &Path) -> std::io::Result<PathBuf> {
+    let target = hermes_config::resolve_credential_link_target(store)?;
+    with_resolved_parent(&target)
+}
+
+fn with_resolved_parent(path: &Path) -> std::io::Result<PathBuf> {
+    let full = std::path::absolute(path)?;
+    // An explicit key allows opening a store before its directory exists.
+    for dir in full.ancestors().skip(1) {
+        match std::fs::canonicalize(dir) {
+            Ok(base) => {
+                let tail = full.strip_prefix(dir).map_err(std::io::Error::other)?;
+                return Ok(base.join(tail));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(full)
+}
+
+fn full_store_path(path: &Path) -> PathBuf {
+    with_resolved_parent(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(super) fn is_linked_store(store: &Path) -> bool {
     hermes_config::resolve_symlink_target(store) != store
 }
 
@@ -310,12 +341,7 @@ pub(crate) fn entry_name(store: &Path) -> String {
 
 /// The entry used before a store path was resolved through a symbolic link.
 pub(crate) fn legacy_entry_name(store: &Path) -> String {
-    let parent = store.parent().filter(|p| !p.as_os_str().is_empty());
-    let full: PathBuf = match (parent.map(std::fs::canonicalize), store.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => std::path::absolute(store).unwrap_or_else(|_| store.to_path_buf()),
-    };
-    entry_digest(&full)
+    entry_digest(&full_store_path(store))
 }
 
 struct KeyLocations {
@@ -362,33 +388,66 @@ pub(crate) fn resolve_with(
     in_use: bool,
     write_file: WriteKeyFile,
 ) -> Result<ResolvedKey, AgentError> {
-    let original = store.to_path_buf();
     let target = KeyLocations::target(store);
-    let result = resolve_with_locations(&original, vault, in_use, write_file, &target);
-    if !is_linked_store(store) || !matches!(&result, Err(AgentError::AuthFailed(_))) {
+    let result = resolve_with_locations(store, vault, in_use, write_file, &target);
+    if !is_linked_store(store) {
         return result;
     }
 
-    // Do not overwrite a target key that already exists. A legacy key is a fallback for
-    // stores created before link paths were resolved, not a replacement for a target key.
-    let target_empty = match read_key_file(&target.key_path) {
-        Ok(None) => match vault {
-            Some(vault) => matches!(vault.get(&target.entry), Ok(None)),
-            None => true,
-        },
-        _ => false,
+    let current = match &result {
+        Ok(resolved) => Some(resolved.key),
+        Err(AgentError::AuthFailed(_)) => None,
+        Err(_) => return result,
     };
-    if !target_empty {
-        return result;
-    }
-
     let legacy = KeyLocations::legacy(store);
-    match resolve_with_locations(store, vault, in_use, write_file, &legacy) {
-        Ok(legacy_key) => {
-            migrate_legacy_key(vault, in_use, write_file, &legacy, &target, legacy_key)
-        }
-        Err(_) => result,
+    let Some(key) = opening_legacy_key(store, &legacy, vault, current) else {
+        return result;
+    };
+    let mut resolved = ResolvedKey {
+        key,
+        notices: Vec::new(),
+    };
+    // A failed copy may have left an unusable entry. Leave both locations intact
+    // unless we can confirm the destination is empty.
+    if result.is_ok() || read_key_file(&target.key_path)?.is_some() {
+        return Ok(resolved);
     }
+    if let Some(vault) = vault {
+        match vault.get(&target.entry) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(resolved),
+            Err(reason) => {
+                if in_use {
+                    resolved.notices.push(Notice::Fallback(reason));
+                }
+                return Ok(resolved);
+            }
+        }
+    }
+    migrate_legacy_key(vault, in_use, write_file, &legacy, &target, resolved)
+}
+
+fn optional_vault_key(vault: Option<&dyn KeyVault>, entry: &str) -> Option<StoreKey> {
+    let raw = vault?.get(entry).ok()??;
+    decode_store_key(raw.trim()).ok()
+}
+
+fn opening_legacy_key(
+    store: &Path,
+    legacy: &KeyLocations,
+    vault: Option<&dyn KeyVault>,
+    current: Option<StoreKey>,
+) -> Option<StoreKey> {
+    let file = read_key_file(&legacy.key_path).ok().flatten();
+    let stored = optional_vault_key(vault, &legacy.entry);
+    let mut candidates = file
+        .into_iter()
+        .chain(stored)
+        .filter(|key| Some(*key) != current)
+        .peekable();
+    candidates.peek()?;
+    let envelope = sealed_envelope(store).ok()??;
+    candidates.find(|key| decrypt_token_cache(key, &envelope).is_ok())
 }
 
 fn resolve_with_locations(
@@ -489,13 +548,7 @@ fn migrate_legacy_key(
     places.settle(key, None, None, &mut resolved.notices);
 
     let target_key = if in_use {
-        match vault {
-            Some(vault) => match vault.get(&target.entry) {
-                Ok(Some(raw)) => decode_store_key(raw.trim()).ok(),
-                _ => None,
-            },
-            None => None,
-        }
+        optional_vault_key(vault, &target.entry)
     } else {
         read_key_file(&target.key_path).ok().flatten()
     };
@@ -513,11 +566,9 @@ fn migrate_legacy_key(
         }
     }
     if let Some(vault) = vault {
-        if let Ok(Some(raw)) = vault.get(&legacy.entry) {
-            if decode_store_key(raw.trim()).ok() == Some(key) {
-                if let Err(error) = vault.delete(&legacy.entry) {
-                    resolved.notices.push(Notice::EntryKept(error));
-                }
+        if optional_vault_key(Some(vault), &legacy.entry) == Some(key) {
+            if let Err(error) = vault.delete(&legacy.entry) {
+                resolved.notices.push(Notice::EntryKept(error));
             }
         }
     }

@@ -129,6 +129,7 @@ async fn auth_manager_refreshes_an_expired_credential_and_persists_the_result() 
     let fixture_key = [17; TOKEN_STORE_KEY_BYTES];
     let store = FileTokenStore {
         path: path.clone(),
+        target: store_key::write_target(&path).unwrap(),
         key: Arc::new(fixture_key),
         cache: Arc::new(RwLock::new(HashMap::new())),
     };
