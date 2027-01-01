@@ -112,7 +112,7 @@ async fn a_symlinked_store_reads_a_legacy_key_file_without_a_vault() {
     let dir = tempdir().unwrap();
     let real = sealed_store(dir.path(), &key(1));
     let linked = dir.path().join("linked.json");
-    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    tokio::fs::symlink(&real, &linked).await.unwrap();
     write_key_file(&linked, &key(1));
 
     let resolved = store_key::load(&linked, None).await.unwrap();
