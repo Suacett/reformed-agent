@@ -974,21 +974,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_on_answers_panicking_request_with_explicit_null_id() {
-        let mut client = client_on(Arc::new(PanickingHandler));
-        client
-            .send(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "method": "session/new",
-                "params": {"cwd": "/tmp"}
-            }))
-            .await;
-        let response = client.next().await;
+        let server = AcpServer::new(Arc::new(PanickingHandler));
+        let mut output = Vec::new();
+        let notification = br#"{"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/tmp"}}"#;
+        server.run_on(&notification[..], &mut output).await.unwrap();
+        assert!(output.is_empty());
+
+        let request =
+            br#"{"jsonrpc":"2.0","id":null,"method":"session/new","params":{"cwd":"/tmp"}}"#;
+        server.run_on(&request[..], &mut output).await.unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response.get("id"), Some(&serde_json::Value::Null));
         assert_eq!(response["error"]["code"], -32603, "{response}");
-
-        client.writer.shutdown().await.unwrap();
-        client.server.await.unwrap();
     }
 
     #[tokio::test]
