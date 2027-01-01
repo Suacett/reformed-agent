@@ -30,8 +30,6 @@ Port Python plugins to Rust with tested registration.
 The following is the complete skill definition that Reformed Agent loads when this skill is triggered. This is what the agent sees as instructions when the skill is active.
 :::
 
-The commands, `~/.hermes` paths and Python below are the skill's own instructions, written for upstream Hermes Agent.
-
 Port one Python plugin to a working Rust plugin. Preserve its observable behaviour and verify production registration. Do not treat a Python plugin directory as executable Rust code.
 
 ## When to Use

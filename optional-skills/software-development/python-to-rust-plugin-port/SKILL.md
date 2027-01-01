@@ -4,6 +4,7 @@ description: "Port Python plugins to Rust with tested registration."
 version: 0.1.0
 author: Brock (Suacett), Hermes Agent
 license: MIT
+compatibility: Reformed Agent
 platforms: [linux]
 metadata:
   hermes:
