@@ -51,4 +51,4 @@ Use this checklist for each plugin port. Record evidence in the porting report. 
 
 ## 5. Template check
 
-Compile and run `references/rust-plugin-template.rs` in a scratch crate with warnings denied. Confirm that its registration and invalid-input test passes. Replace the example behaviour before using it for a real port.
+Run `cargo test --locked -p hermes-agent --test skill_catalog_contracts plugin_template::` from the repository root. Confirm that the registration and invalid-input test runs and passes. Replace the example behaviour before using it for a real port.

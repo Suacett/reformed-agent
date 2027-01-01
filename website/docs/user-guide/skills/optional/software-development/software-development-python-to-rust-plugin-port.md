@@ -46,7 +46,6 @@ Do not use this skill for an MCP server, a skill migration, or a general upstrea
 
 - A Reformed Agent source checkout and its Rust toolchain.
 - The `terminal`, `read_file`, `search_files`, `write_file`, and `patch` tools.
-- The p620 builder for heavy Rust builds and tests.
 - No Python runtime dependency in the installed binary.
 
 ## How to Run
@@ -82,12 +81,12 @@ Start with `references/rust-plugin-template.rs`. It is a compile-checked example
 | Context injection | `ContextEngine` or `PluginContext::inject_message` |
 | Lifecycle | `Plugin::initialize` and `Plugin::shutdown` |
 
-Run heavy Rust checks through the builder:
+From the repository root, run the example first, then the crate tests and Clippy.
 
 ```bash
-p620-run bash -c 'umask 077; cargo nextest run -p hermes-agent <test-filter>'
-p620-run bash -c 'umask 077; cargo nextest run -p hermes-agent'
-p620-run bash -c 'umask 077; cargo clippy -p hermes-agent --all-targets -- -D warnings'
+cargo test --locked -p hermes-agent --test skill_catalog_contracts plugin_template::
+cargo test --locked -p hermes-agent
+cargo clippy --locked -p hermes-agent --all-targets -- -D warnings
 ```
 
 Also run `cargo fmt --all --check`, `bash scripts/check-runtime-placeholders.sh`, and the repository's crate-layer, Rust-only, and module-size gates when the change touches runtime code.
