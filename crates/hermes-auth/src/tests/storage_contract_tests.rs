@@ -123,16 +123,45 @@ async fn store_lock_preserves_a_file_in_place_of_the_directory() {
 }
 
 #[tokio::test]
+async fn a_cancelled_save_keeps_the_lock_until_it_publishes_the_saved_cache() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tokens.json");
+    let store = FileTokenStore::open(&path, None).await.unwrap();
+    let reader = store.cache.read().await;
+    let writer = store.clone();
+    let save =
+        tokio::spawn(async move { writer.upsert(sample_credential("saved", "fixture")).await });
+
+    // Pause cache publication after the atomic write, then cancel the caller.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !path.is_file() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    save.abort();
+    assert!(save.await.unwrap_err().is_cancelled());
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("json.lock"))
+        .unwrap();
+    let held = matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    drop(probe);
+    drop(reader);
+    let _lock = lock_store_file(&path).await.unwrap();
+    assert!(held);
+    assert_eq!(store.list_providers().await, ["saved"]);
+}
+
+#[tokio::test]
 async fn auth_manager_refreshes_an_expired_credential_and_persists_the_result() {
     let dir = tempdir().expect("isolated credential store");
     let path = dir.path().join("synthetic-credentials.json");
     let fixture_key = [17; TOKEN_STORE_KEY_BYTES];
-    let store = FileTokenStore {
-        path: path.clone(),
-        target: store_key::write_target(&path).unwrap(),
-        key: Arc::new(fixture_key),
-        cache: Arc::new(RwLock::new(HashMap::new())),
-    };
+    super::store_key_tests::write_key_file(&path, &fixture_key);
+    let store = FileTokenStore::new(&path).await.unwrap();
     let manager = AuthManager::new(store);
     assert!(manager.get_access_token("absent").await.unwrap().is_none());
 
@@ -175,8 +204,8 @@ async fn auth_manager_refreshes_an_expired_credential_and_persists_the_result() 
             .as_deref(),
         Some("refreshed-placeholder")
     );
-    let (persisted, migrated) = load_token_cache(&path, &fixture_key).await.unwrap();
-    assert!(!migrated);
+    let (persisted, format) = load_token_cache(&path, &fixture_key).await.unwrap();
+    assert!(matches!(format, CacheFormat::Sealed));
     let restored = &persisted["refresh-fixture"];
     assert_eq!(restored.access_token, "refreshed-placeholder");
     assert!(!restored.is_expired(30));
@@ -196,9 +225,9 @@ async fn stored_credentials_distinguish_empty_and_malformed_inputs() {
     let path = dir.path().join("synthetic-credentials.json");
     let fixture_key = [5; TOKEN_STORE_KEY_BYTES];
     std::fs::write(&path, b" \n").unwrap();
-    let (cache, migrated) = load_token_cache(&path, &fixture_key).await.unwrap();
+    let (cache, format) = load_token_cache(&path, &fixture_key).await.unwrap();
     assert!(cache.is_empty());
-    assert!(!migrated);
+    assert!(matches!(format, CacheFormat::Empty(_)));
 
     std::fs::write(&path, b"{broken").unwrap();
     assert!(matches!(

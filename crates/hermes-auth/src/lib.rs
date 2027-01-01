@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -44,6 +44,13 @@ const TOKEN_STORE_NONCE_BYTES: usize = 12;
 const TOKEN_STORE_KEY_ENV: &str = "HERMES_TOKEN_STORE_KEY_B64";
 
 type TokenCache = HashMap<String, OAuthCredential>;
+
+enum CacheFormat {
+    Missing,
+    Empty(String),
+    Plaintext(String),
+    Sealed,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthCredential {
@@ -91,8 +98,7 @@ pub fn generate_pkce_pair() -> PkcePair {
 
 #[derive(Clone)]
 pub struct FileTokenStore {
-    path: PathBuf,
-    target: PathBuf,
+    path: Arc<store_key::StorePath>,
     key: Arc<[u8; TOKEN_STORE_KEY_BYTES]>,
     cache: Arc<RwLock<TokenCache>>,
 }
@@ -108,18 +114,17 @@ impl FileTokenStore {
         path: &Path,
         vault: Option<Arc<dyn store_key::KeyVault>>,
     ) -> Result<Self, AgentError> {
-        let path = path.to_path_buf();
-        let target = store_key::write_target(&path)?;
-        let key = store_key::load(&path, vault).await?;
-        let (initial, migrate_legacy) = load_token_cache(&target, &key).await?;
+        let path = store_key::StorePath::resolve(path, vault)?;
+        let key = store_key::load_for_target(Arc::clone(&path)).await?;
+        path.check()?;
+        let (initial, format) = load_token_cache(&path.target, &key).await?;
         register_secrets(&initial);
         let store = Self {
             path,
-            target,
             key: Arc::new(key),
             cache: Arc::new(RwLock::new(initial)),
         };
-        if migrate_legacy {
+        if matches!(format, CacheFormat::Plaintext(_)) {
             // Rewrite legacy plaintext content to encrypted envelope format.
             store.update(|_| {}).await?;
         }
@@ -148,19 +153,12 @@ impl FileTokenStore {
     /// the agent's OAuth refresh takes (`tokens.json.lock` beside the resolved store), so a token
     /// another process saved since this store was opened is kept.
     async fn update(&self, change: impl FnOnce(&mut TokenCache)) -> Result<(), AgentError> {
-        self.check_target()?;
-        let _lock = if store_key::is_linked_store(&self.path) {
-            lock_resolved_store(&self.target).await?
-        } else {
-            lock_store_file(&self.target).await?
-        };
-        self.check_target()?;
-        let (mut current, _) = load_token_cache(&self.target, &self.key).await?;
+        self.path.check()?;
+        let lock = self.path.lock().await?;
+        let (mut current, format) = load_token_cache(&self.path.target, &self.key).await?;
         change(&mut current);
         register_secrets(&current);
-        self.flush(&current).await?;
-        *self.cache.write().await = current;
-        Ok(())
+        self.flush(current, format, lock).await
     }
 
     pub async fn list_providers(&self) -> Vec<String> {
@@ -169,27 +167,27 @@ impl FileTokenStore {
         providers
     }
 
-    fn check_target(&self) -> Result<(), AgentError> {
-        if store_key::write_target(&self.path)? != self.target {
-            return Err(AgentError::Config(
-                "Token store link changed. Reopen the store before saving.".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    async fn flush(&self, cache: &TokenCache) -> Result<(), AgentError> {
-        let envelope = encrypt_token_cache(&self.key, cache)?;
+    async fn flush(
+        &self,
+        cache: TokenCache,
+        format: CacheFormat,
+        lock: std::fs::File,
+    ) -> Result<(), AgentError> {
+        let envelope = encrypt_token_cache(&self.key, &cache)?;
         let content =
             serde_json::to_vec_pretty(&envelope).map_err(|e| AgentError::Config(e.to_string()))?;
-        self.check_target()?;
-        let target = self.target.clone();
+        let path = Arc::clone(&self.path);
+        let key = Arc::clone(&self.key);
+        let saved = self.cache.clone();
+        // The write continues if the caller is cancelled. Keep the lock through publication.
         tokio::task::spawn_blocking(move || {
-            hermes_config::atomic_write_owner_only_in_existing_dir(&target, &content)
+            let _lock = lock;
+            path.save(&content, &key, format)?;
+            *saved.blocking_write() = cache;
+            Ok(())
         })
         .await
         .map_err(|e| AgentError::Io(e.to_string()))?
-        .map_err(|e| AgentError::Io(e.to_string()))
     }
 }
 
@@ -282,23 +280,21 @@ pub fn probe_auth_store_write(path: &Path) -> Result<(), AgentError> {
 async fn load_token_cache(
     path: &Path,
     key: &[u8; TOKEN_STORE_KEY_BYTES],
-) -> Result<(TokenCache, bool), AgentError> {
-    if !tokio::fs::try_exists(path)
-        .await
-        .map_err(|e| AgentError::Io(e.to_string()))?
-    {
-        return Ok((HashMap::new(), false));
-    }
-    let raw = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| AgentError::Io(e.to_string()))?;
+) -> Result<(TokenCache, CacheFormat), AgentError> {
+    let raw = match tokio::fs::read_to_string(path).await {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((HashMap::new(), CacheFormat::Missing))
+        }
+        Err(e) => return Err(AgentError::Io(e.to_string())),
+    };
     if raw.trim().is_empty() {
-        return Ok((HashMap::new(), false));
+        return Ok((HashMap::new(), CacheFormat::Empty(raw)));
     }
 
     if let Ok(envelope) = serde_json::from_str::<TokenStoreEnvelope>(&raw) {
         let cache = decrypt_token_cache(key, &envelope)?;
-        return Ok((cache, false));
+        return Ok((cache, CacheFormat::Sealed));
     }
 
     // serde's own message would quote a token it could not use.
@@ -306,7 +302,7 @@ async fn load_token_cache(
         .map_err(|e| AgentError::Config(hermes_core::secret_values::json_error_at(&e)))?;
     let display_path = path.display();
     tracing::warn!(path = %display_path, "Legacy plaintext token store detected; migrating to encrypted format");
-    Ok((legacy, true))
+    Ok((legacy, CacheFormat::Plaintext(raw)))
 }
 
 fn encrypt_token_cache(
@@ -711,6 +707,7 @@ pub async fn exchange_refresh_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     #[test]

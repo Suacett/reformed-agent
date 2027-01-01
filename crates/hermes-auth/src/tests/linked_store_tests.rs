@@ -10,7 +10,7 @@ use std::os::unix::fs::symlink;
 #[test]
 fn resolving_a_store_stops_at_the_root_and_propagates_invalid_parents() {
     let root = std::path::Path::new("/");
-    assert_eq!(store_key::resolved_store_path(root), root);
+    assert_eq!(store_key::write_target(root).unwrap(), root);
 
     let dir = tempdir().unwrap();
     let file = dir.path().join("profile");
@@ -255,6 +255,275 @@ async fn a_failed_file_copy_does_not_hide_the_working_legacy_entry() {
     assert!(opens(&real, &opened));
     assert_eq!(vault.value(&legacy), Some(b64(&key(1))));
     assert_eq!(key_file(&real), Some(b64(&key(9))));
+}
+
+#[tokio::test]
+async fn migrating_a_vault_entry_keeps_a_key_file_shared_by_both_names() {
+    let dir = tempdir().unwrap();
+    let real = sealed_store(dir.path(), &key(1));
+    let link = dir.path().join("tokens.enc");
+    let legacy = store_key::entry_name(&link);
+    symlink(&real, &link).unwrap();
+    let vault = Arc::new(FakeVault {
+        off_by_default: true,
+        ..Default::default()
+    });
+    vault.put(&legacy, &b64(&key(1)));
+
+    let loaded = store_key::load(&link, Some(vault.clone())).await.unwrap();
+    assert!(opens(&real, &loaded));
+    assert_eq!(vault.value(&legacy), None);
+    assert_eq!(key_file(&real), Some(b64(&key(1))));
+    FileTokenStore::open(&real, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn disabling_the_vault_uses_its_target_key_despite_a_malformed_legacy_file() {
+    let dir = tempdir().unwrap();
+    let real = sealed_store(dir.path(), &key(1));
+    let link = dir.path().join("link.json");
+    symlink(&real, &link).unwrap();
+    std::fs::write(link.with_extension("key"), b"invalid").unwrap();
+    let vault = Arc::new(FakeVault {
+        off_by_default: true,
+        ..Default::default()
+    });
+    vault.put(&store_key::entry_name(&real), &b64(&key(1)));
+
+    let loaded = store_key::load(&link, Some(vault)).await.unwrap();
+    assert!(opens(&real, &loaded));
+    assert_eq!(key_file(&real), Some(b64(&key(1))));
+    assert_eq!(key_file(&link).as_deref(), Some("invalid"));
+}
+
+#[tokio::test]
+async fn opening_a_link_rechecks_its_target_after_waiting_for_the_lock() {
+    let dir = tempdir().unwrap();
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let link = dir.path().join("link.json");
+    symlink(&first, &link).unwrap();
+    let vault = Arc::new(FakeVault::default());
+    let lock = lock_store_file(&first).await.unwrap();
+    let open = FileTokenStore::open(&link, Some(vault.clone()));
+    tokio::pin!(open);
+    assert!(futures::poll!(open.as_mut()).is_pending());
+    std::fs::remove_file(&link).unwrap();
+    symlink(&second, &link).unwrap();
+    drop(lock);
+
+    assert!(open.await.is_err());
+    assert!(vault.entries.lock().unwrap().is_empty());
+    assert_eq!(key_file(&second), None);
+}
+
+#[tokio::test]
+async fn replacing_a_directory_at_the_same_path_requires_reopening() {
+    let dir = tempdir().unwrap();
+    let active = dir.path().join("active");
+    let moved = dir.path().join("old");
+    std::fs::create_dir(&active).unwrap();
+    let link = dir.path().join("profile.json");
+    symlink(active.join("tokens.json"), &link).unwrap();
+    let store = FileTokenStore::new(&link).await.unwrap();
+    store
+        .upsert(sample_credential("saved", "fixture"))
+        .await
+        .unwrap();
+    std::fs::rename(&active, &moved).unwrap();
+    std::fs::create_dir(&active).unwrap();
+
+    assert!(store.remove("saved").await.is_err());
+    assert!(std::fs::read_dir(&active).unwrap().next().is_none());
+    let old = FileTokenStore::new(moved.join("tokens.json"))
+        .await
+        .unwrap();
+    assert_eq!(old.list_providers().await, ["saved"]);
+    assert_eq!(store.list_providers().await, ["saved"]);
+}
+
+#[tokio::test]
+async fn an_open_store_never_recreates_a_moved_store_with_a_stranded_key() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("tokens.json");
+    let link = dir.path().join("profile.json");
+    let moved = dir.path().join("moved.json");
+    symlink(&real, &link).unwrap();
+    let writer = FileTokenStore::new(&link).await.unwrap();
+    let early = FileTokenStore::new(&link).await.unwrap();
+    writer
+        .upsert(sample_credential("first", "fixture"))
+        .await
+        .unwrap();
+    let reader = FileTokenStore::new(&link).await.unwrap();
+    let existing = FileTokenStore::new(&link).await.unwrap();
+    let direct = FileTokenStore::new(&real).await.unwrap();
+    direct
+        .upsert(sample_credential("second", "fixture"))
+        .await
+        .unwrap();
+    reader.remove("not-present").await.unwrap();
+    assert_eq!(reader.list_providers().await, ["first", "second"]);
+
+    std::fs::rename(&real, &moved).unwrap();
+    assert!(writer.remove("first").await.is_err());
+    assert!(!real.exists());
+    std::fs::rename(real.with_extension("key"), moved.with_extension("key")).unwrap();
+    for store in [&writer, &existing, &reader, &direct] {
+        assert!(store.remove("first").await.is_err());
+        assert!(store.get("first").await.is_some());
+        assert!(!real.exists());
+    }
+    assert!(early
+        .upsert(sample_credential("late", "fixture"))
+        .await
+        .is_err());
+    assert!(!real.exists());
+    assert!(early.list_providers().await.is_empty());
+    let reopened = FileTokenStore::new(&moved).await.unwrap();
+    assert_eq!(reopened.list_providers().await, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn a_changed_vault_key_blocks_first_save_until_the_store_is_reopened() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("tokens.json");
+    let link = dir.path().join("profile.json");
+    symlink(&real, &link).unwrap();
+    let vault = Arc::new(FakeVault::default());
+    let store = FileTokenStore::open(&link, Some(vault.clone()))
+        .await
+        .unwrap();
+    let entry = store_key::entry_name(&real);
+    vault.put(&entry, &b64(&key(3)));
+
+    assert!(store
+        .upsert(sample_credential("stale", "fixture"))
+        .await
+        .is_err());
+    assert!(!real.exists());
+    assert_eq!(vault.value(&entry), Some(b64(&key(3))));
+    for content in ["", " \n", "{}"] {
+        std::fs::write(&real, content).unwrap();
+        assert!(store
+            .upsert(sample_credential("stale", "fixture"))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), content);
+    }
+    let reopened = FileTokenStore::open(&link, Some(vault)).await.unwrap();
+    reopened
+        .upsert(sample_credential("saved", "fixture"))
+        .await
+        .unwrap();
+    assert!(opens(&real, &key(3)));
+}
+
+async fn pause_first_save(
+    store: FileTokenStore,
+    vault: &FakeVault,
+) -> tokio::task::JoinHandle<Result<(), AgentError>> {
+    use std::sync::atomic::Ordering;
+
+    let before = vault.gets.load(Ordering::SeqCst);
+    vault.hold.store(true, Ordering::SeqCst);
+    let save =
+        tokio::spawn(async move { store.upsert(sample_credential("stale", "fixture")).await });
+    let paused = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while vault.gets.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    if paused.is_err() {
+        vault.hold.store(false, Ordering::SeqCst);
+    }
+    paused.unwrap();
+    save
+}
+
+#[tokio::test]
+async fn a_first_save_rechecks_the_directory_after_the_vault_returns() {
+    let dir = tempdir().unwrap();
+    let active = dir.path().join("active");
+    let moved = dir.path().join("moved");
+    std::fs::create_dir(&active).unwrap();
+    let link = dir.path().join("profile.json");
+    symlink(active.join("tokens.json"), &link).unwrap();
+    let vault = Arc::new(FakeVault::default());
+    let store = FileTokenStore::open(&link, Some(vault.clone()))
+        .await
+        .unwrap();
+    let save = pause_first_save(store, &vault).await;
+    let changed = std::fs::rename(&active, &moved).and_then(|()| std::fs::create_dir(&active));
+    vault.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    changed.unwrap();
+    assert!(save.await.unwrap().is_err());
+    assert!(std::fs::read_dir(&active).unwrap().next().is_none());
+    assert!(!moved.join("tokens.json").exists());
+}
+
+#[tokio::test]
+async fn a_first_save_preserves_a_replacement_during_the_vault_lookup() {
+    for initial in ["", " \n", "{}"] {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("tokens.json");
+        let link = dir.path().join("profile.json");
+        symlink(&real, &link).unwrap();
+        let vault = Arc::new(FakeVault::default());
+        let store = FileTokenStore::open(&link, Some(vault.clone()))
+            .await
+            .unwrap();
+        std::fs::write(&real, initial).unwrap();
+        let other = sealed_store(&dir.path().join("other"), &key(7));
+        let replacement = std::fs::read(other).unwrap();
+        let save = pause_first_save(store.clone(), &vault).await;
+        let changed = std::fs::write(&real, &replacement);
+        vault.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        changed.unwrap();
+        assert!(save.await.unwrap().is_err());
+        assert_eq!(std::fs::read(&real).unwrap(), replacement);
+        assert!(store.list_providers().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_old_key_cannot_seed_a_new_linked_store() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("tokens.json");
+    let link = dir.path().join("profile.json");
+    symlink(&real, &link).unwrap();
+    write_key_file(&link, &key(2));
+
+    let store = FileTokenStore::new(&link).await.unwrap();
+    store
+        .upsert(sample_credential("saved", "fixture"))
+        .await
+        .unwrap();
+    let reopened = FileTokenStore::new(&real).await.unwrap();
+    assert_eq!(reopened.list_providers().await, ["saved"]);
+    assert_eq!(key_file(&link), Some(b64(&key(2))));
+    assert!(!opens(&real, &key(2)));
+}
+
+#[tokio::test]
+async fn a_disabled_locked_vault_allows_reading_with_the_legacy_file_without_a_lock() {
+    let dir = tempdir().unwrap();
+    let real = sealed_store(dir.path(), &key(1));
+    let link = dir.path().join("profile.json");
+    symlink(&real, &link).unwrap();
+    write_key_file(&link, &key(1));
+    std::fs::create_dir(real.with_extension("json.lock")).unwrap();
+    let vault = Arc::new(FakeVault {
+        off_by_default: true,
+        get_fails: Some("locked"),
+        ..Default::default()
+    });
+
+    let store = FileTokenStore::open(&link, Some(vault)).await.unwrap();
+    assert_eq!(store.list_providers().await, ["openai"]);
+    assert_eq!(key_file(&link), Some(b64(&key(1))));
+    assert_eq!(key_file(&real), None);
 }
 
 #[tokio::test]
