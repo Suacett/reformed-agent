@@ -114,9 +114,7 @@ impl FileTokenStore {
         path: &Path,
         vault: Option<Arc<dyn store_key::KeyVault>>,
     ) -> Result<Self, AgentError> {
-        let path = store_key::StorePath::resolve(path, vault)?;
-        let key = store_key::load_for_target(Arc::clone(&path)).await?;
-        path.check()?;
+        let (path, key) = store_key::open(path, vault).await?;
         let (initial, format) = load_token_cache(&path.target, &key).await?;
         register_secrets(&initial);
         let store = Self {
@@ -153,7 +151,6 @@ impl FileTokenStore {
     /// the agent's OAuth refresh takes (`tokens.json.lock` beside the resolved store), so a token
     /// another process saved since this store was opened is kept.
     async fn update(&self, change: impl FnOnce(&mut TokenCache)) -> Result<(), AgentError> {
-        self.path.check()?;
         let lock = self.path.lock().await?;
         let (mut current, format) = load_token_cache(&self.path.target, &self.key).await?;
         change(&mut current);
@@ -849,9 +846,11 @@ mod tests {
     async fn file_token_store_reopens_a_symlinked_store_with_the_same_key() {
         let dir = tempdir().unwrap();
         let real = dir.path().join("vault").join("tokens.json");
-        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        tokio::fs::create_dir_all(real.parent().unwrap())
+            .await
+            .unwrap();
         let link = dir.path().join("tokens.json");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        tokio::fs::symlink(&real, &link).await.unwrap();
 
         let store = FileTokenStore::open(&link, None).await.unwrap();
         store
@@ -875,23 +874,32 @@ mod tests {
         let dir = tempdir().unwrap();
         let vault = dir.path().join("vault");
         let real = vault.join("tokens.json");
-        std::fs::create_dir_all(&vault).unwrap();
+        tokio::fs::create_dir_all(&vault).await.unwrap();
         let link = dir.path().join("tokens.json");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        tokio::fs::symlink(&real, &link).await.unwrap();
 
         let store = FileTokenStore::open(&link, None).await.unwrap();
         store
             .upsert(sample_credential("openai", "before-unmount"))
             .await
             .unwrap();
-        std::fs::remove_dir_all(&vault).unwrap();
+        tokio::fs::remove_dir_all(&vault).await.unwrap();
 
         let result = store
             .upsert(sample_credential("anthropic", "after-unmount"))
             .await;
         assert!(result.is_err());
-        assert!(!vault.exists(), "the target folder was recreated");
-        assert!(link.is_symlink(), "the token store link was replaced");
+        assert!(
+            !tokio::fs::try_exists(&vault).await.unwrap(),
+            "the target folder was recreated"
+        );
+        assert!(
+            tokio::fs::symlink_metadata(&link)
+                .await
+                .unwrap()
+                .is_symlink(),
+            "the token store link was replaced"
+        );
     }
 
     #[cfg(unix)]

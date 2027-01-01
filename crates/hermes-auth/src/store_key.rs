@@ -5,23 +5,25 @@
 //! (Credential Manager, or Keychain when the setting turns it on) where one is usable, otherwise
 //! in an owner-only key file beside the store.
 //!
-//! Every step runs under the store's lock file, so 2 processes opening a new store at once
+//! Key changes run under the store's lock file, so 2 processes opening a new store at once
 //! end up with one key. A key is only ever created for a store that holds no ciphertext, so a
 //! key that cannot be found never turns into a second key that orphans the store.
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use base64::Engine;
 use hermes_core::AgentError;
-use sha2::{Digest, Sha256};
 
-use crate::{
-    decode_store_key, decrypt_token_cache, lock_store_file, TokenStoreEnvelope,
-    TOKEN_STORE_KEY_BYTES, TOKEN_STORE_KEY_ENV,
-};
+use crate::{decode_store_key, decrypt_token_cache, TokenStoreEnvelope, TOKEN_STORE_KEY_BYTES};
+
+mod target;
+#[cfg(test)]
+pub(crate) use target::{entry_name, resolve_with};
+#[cfg(all(test, unix))]
+pub(crate) use target::{legacy_entry_name, write_target};
+pub(crate) use target::{open, StorePath};
 
 /// `on` (`1`, `true`, `yes`) or `off` (`0`, `false`, `no`): whether the sealing key lives in the
 /// credential store. Unset or empty means the credential store's own default.
@@ -42,6 +44,8 @@ pub(crate) trait KeyVault: Send + Sync {
     fn delete(&self, entry: &str) -> Result<(), String>;
     /// Whether keys go here when [`CREDENTIAL_STORE_ENV`] is unset.
     fn on_by_default(&self) -> bool;
+    #[cfg(test)]
+    fn before_lock(&self);
 }
 
 /// The operating system's credential store: Credential Manager or the login keychain.
@@ -168,73 +172,7 @@ pub(crate) async fn load(
     store: &Path,
     vault: Option<Arc<dyn KeyVault>>,
 ) -> Result<StoreKey, AgentError> {
-    load_for_target(StorePath::resolve(store, vault)?).await
-}
-
-/// Use the same target for the key, the lock and the token file.
-pub(super) async fn load_for_target(path: Arc<StorePath>) -> Result<StoreKey, AgentError> {
-    if let Ok(raw) = std::env::var(TOKEN_STORE_KEY_ENV) {
-        return decode_store_key(raw.trim());
-    }
-    let store = path.target.as_path();
-    let vault = &path.vault;
-    let legacy = KeyLocations::legacy(&path.original);
-    let in_use = match vault {
-        Some(vault) => credential_store_on(vault.on_by_default())?,
-        None => false,
-    };
-    if !in_use {
-        let has_entry = |entry: &str| {
-            vault
-                .as_ref()
-                .is_some_and(|v| matches!(v.get(entry), Ok(Some(_))))
-        };
-        // The key file is where the key belongs, and an existing one with nothing in the
-        // credential store to move or clear never changes: read it without writing or waiting
-        // for the lock, so a read-only folder still opens.
-        if let Some(key) = read_key_file(&store.with_extension("key"))? {
-            if !has_entry(&entry_digest(store)) {
-                if let Some(legacy) = &legacy {
-                    return Ok(
-                        opening_legacy_key(store, legacy, vault.as_deref(), Some(key))
-                            .unwrap_or(key),
-                    );
-                }
-                return Ok(key);
-            }
-        }
-        if let Some(legacy) = &legacy {
-            // A link can outlive its old store. Its key must open this one.
-            if let Some(file) = read_key_file(&legacy.key_path).transpose() {
-                if !has_entry(&legacy.entry) && !has_entry(&entry_digest(store)) {
-                    let key = file?;
-                    if sealed_envelope(store)?
-                        .is_some_and(|sealed| decrypt_token_cache(&key, &sealed).is_ok())
-                    {
-                        return Ok(key);
-                    }
-                }
-            }
-        }
-    }
-    let lock = path.lock().await?;
-    // The lock goes with the lookup: if this future is dropped, the lookup still runs to its end,
-    // and nothing else may open the store until it has.
-    let resolved = tokio::task::spawn_blocking(move || {
-        let _lock = lock;
-        path.check()?;
-        resolve_pinned(
-            &path.target,
-            legacy,
-            path.vault.as_deref(),
-            in_use,
-            write_key_file,
-        )
-    })
-    .await
-    .map_err(|e| AgentError::Io(e.to_string()))??;
-    report(&resolved.notices, &FALLBACK_REPORTED);
-    Ok(resolved.key)
+    open(store, vault).await.map(|(_, key)| key)
 }
 
 /// [`CREDENTIAL_STORE_ENV`] read strictly: a value that is neither on nor off is an error, not a
@@ -291,173 +229,6 @@ pub(crate) fn report(notices: &[Notice], fallback_reported: &AtomicBool) {
     }
 }
 
-pub(super) struct StorePath {
-    original: PathBuf,
-    pub(super) target: PathBuf,
-    directory: OnceLock<hermes_config::FileIdentity>,
-    present: AtomicBool,
-    vault: Option<Arc<dyn KeyVault>>,
-}
-
-impl StorePath {
-    pub(super) fn resolve(
-        original: &Path,
-        vault: Option<Arc<dyn KeyVault>>,
-    ) -> std::io::Result<Arc<Self>> {
-        let target = write_target(original)?;
-        let directory = target.parent().and_then(hermes_config::file_identity);
-        Ok(Arc::new(Self {
-            original: original.to_path_buf(),
-            present: AtomicBool::new(target.try_exists()?),
-            vault,
-            target,
-            directory: directory.map(OnceLock::from).unwrap_or_default(),
-        }))
-    }
-
-    pub(super) fn check(&self) -> Result<(), AgentError> {
-        // An explicit key permits creating the directory on the first save.
-        let same_directory = match self.target.parent().and_then(hermes_config::file_identity) {
-            Some(current) => self.directory.get_or_init(|| current).same_file(&current),
-            None => self.directory.get().is_none(),
-        };
-        if !same_directory || write_target(&self.original)? != self.target {
-            return Err(AgentError::Config(
-                "Token store link changed. Reopen the store before saving.".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn lock(&self) -> Result<std::fs::File, AgentError> {
-        let lock = if is_linked_store(&self.original) {
-            crate::lock_resolved_store(&self.target).await?
-        } else {
-            lock_store_file(&self.target).await?
-        };
-        self.check()?;
-        Ok(lock)
-    }
-
-    fn key_available(&self, key: &StoreKey) -> Result<bool, AgentError> {
-        if let Ok(raw) = std::env::var(TOKEN_STORE_KEY_ENV) {
-            return Ok(decode_store_key(raw.trim())? == *key);
-        }
-        Ok(
-            read_key_file(&self.target.with_extension("key"))? == Some(*key)
-                || optional_vault_key(self.vault.as_deref(), &entry_digest(&self.target))
-                    == Some(*key),
-        )
-    }
-
-    pub(super) fn save(
-        &self,
-        content: &[u8],
-        key: &StoreKey,
-        format: crate::CacheFormat,
-    ) -> Result<(), AgentError> {
-        use crate::CacheFormat;
-        let changed = || {
-            AgentError::Config(
-                "Token store or key changed. Reopen the store before saving.".to_string(),
-            )
-        };
-        if !matches!(format, CacheFormat::Sealed) && !self.key_available(key)? {
-            return Err(changed());
-        }
-        // A credential store lookup can block whilst the directory or file changes.
-        self.check()?;
-        let unchanged = match format {
-            CacheFormat::Missing => {
-                !self.present.load(Ordering::Acquire) && !self.target.try_exists()?
-            }
-            CacheFormat::Empty(raw) | CacheFormat::Plaintext(raw) => {
-                std::fs::read(&self.target)? == raw.as_bytes()
-            }
-            CacheFormat::Sealed => self.target.try_exists()?,
-        };
-        if !unchanged {
-            return Err(changed());
-        }
-        hermes_config::atomic_write_owner_only_in_existing_dir(&self.target, content)
-            .map_err(|e| AgentError::Io(e.to_string()))?;
-        self.present.store(true, Ordering::Release);
-        Ok(())
-    }
-}
-
-// Pin the directory used for key lookup, including links in parent directories.
-pub(super) fn write_target(store: &Path) -> std::io::Result<PathBuf> {
-    let target = hermes_config::resolve_credential_link_target(store)?;
-    with_resolved_parent(&target)
-}
-
-fn with_resolved_parent(path: &Path) -> std::io::Result<PathBuf> {
-    let full = std::path::absolute(path)?;
-    // An explicit key allows opening a store before its directory exists.
-    for dir in full.ancestors().skip(1) {
-        match std::fs::canonicalize(dir) {
-            Ok(base) => {
-                let tail = full.strip_prefix(dir).map_err(std::io::Error::other)?;
-                return Ok(base.join(tail));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(full)
-}
-
-fn full_store_path(path: &Path) -> PathBuf {
-    with_resolved_parent(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn is_linked_store(store: &Path) -> bool {
-    hermes_config::resolve_symlink_target(store) != store
-}
-
-fn entry_digest(full: &Path) -> String {
-    let digest = Sha256::digest(full.as_os_str().as_encoded_bytes());
-    digest.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
-}
-
-/// The credential-store entry for the store at `store`: a digest of its full path, so 2
-/// profiles or installations never share an entry and one store always finds its own.
-#[cfg(test)]
-pub(crate) fn entry_name(store: &Path) -> String {
-    let target = write_target(store).unwrap_or_else(|_| full_store_path(store));
-    entry_digest(&target)
-}
-
-/// The entry used before a store path was resolved through a symbolic link.
-#[cfg(all(test, unix))]
-pub(crate) fn legacy_entry_name(store: &Path) -> String {
-    entry_digest(&full_store_path(store))
-}
-
-struct KeyLocations {
-    key_path: PathBuf,
-    entry: String,
-}
-
-impl KeyLocations {
-    fn at(store: &Path) -> Self {
-        Self {
-            key_path: store.with_extension("key"),
-            entry: entry_digest(store),
-        }
-    }
-
-    fn legacy(store: &Path) -> Option<Self> {
-        is_linked_store(store).then(|| Self::at(&full_store_path(store)))
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn resolve(
     store: &Path,
@@ -470,222 +241,9 @@ pub(crate) fn resolve(
 /// How a key is written to the key file when it moves there; tests pass one that goes wrong.
 pub(crate) type WriteKeyFile = fn(&Path, &StoreKey) -> Result<(), AgentError>;
 
-#[cfg(test)]
-pub(crate) fn resolve_with(
-    store: &Path,
-    vault: Option<&dyn KeyVault>,
-    in_use: bool,
-    write_file: WriteKeyFile,
-) -> Result<ResolvedKey, AgentError> {
-    resolve_pinned(
-        &write_target(store)?,
-        KeyLocations::legacy(store),
-        vault,
-        in_use,
-        write_file,
-    )
-}
-
-/// The caller holds the target's lock. Never resolve a different store whilst migrating its key.
-fn resolve_pinned(
-    store: &Path,
-    legacy: Option<KeyLocations>,
-    vault: Option<&dyn KeyVault>,
-    in_use: bool,
-    write_file: WriteKeyFile,
-) -> Result<ResolvedKey, AgentError> {
-    let target = KeyLocations::at(store);
-    let result = resolve_with_locations(store, vault, in_use, write_file, &target);
-    let Some(legacy) = legacy else {
-        return result;
-    };
-
-    let current = match &result {
-        Ok(resolved) => Some(resolved.key),
-        Err(AgentError::AuthFailed(_)) => None,
-        Err(_) => return result,
-    };
-    let Some(key) = opening_legacy_key(store, &legacy, vault, current) else {
-        return result;
-    };
-    let mut resolved = ResolvedKey {
-        key,
-        notices: Vec::new(),
-    };
-    // A failed copy may have left an unusable entry. Leave both locations intact
-    // unless we can confirm the destination is empty.
-    if result.is_ok() || read_key_file(&target.key_path)?.is_some() {
-        return Ok(resolved);
-    }
-    if let Some(vault) = vault {
-        match vault.get(&target.entry) {
-            Ok(None) => {}
-            Ok(Some(_)) => return Ok(resolved),
-            Err(reason) => {
-                if in_use {
-                    resolved.notices.push(Notice::Fallback(reason));
-                }
-                return Ok(resolved);
-            }
-        }
-    }
-    migrate_legacy_key(vault, in_use, write_file, &legacy, &target, resolved)
-}
-
-fn optional_vault_key(vault: Option<&dyn KeyVault>, entry: &str) -> Option<StoreKey> {
-    let raw = vault?.get(entry).ok()??;
-    decode_store_key(raw.trim()).ok()
-}
-
-fn opening_legacy_key(
-    store: &Path,
-    legacy: &KeyLocations,
-    vault: Option<&dyn KeyVault>,
-    current: Option<StoreKey>,
-) -> Option<StoreKey> {
-    let file = read_key_file(&legacy.key_path).ok().flatten();
-    let stored = optional_vault_key(vault, &legacy.entry);
-    let mut candidates = file
-        .into_iter()
-        .chain(stored)
-        .filter(|key| Some(*key) != current)
-        .peekable();
-    candidates.peek()?;
-    let envelope = sealed_envelope(store).ok()??;
-    candidates.find(|key| decrypt_token_cache(key, &envelope).is_ok())
-}
-
-fn resolve_with_locations(
-    store: &Path,
-    vault: Option<&dyn KeyVault>,
-    in_use: bool,
-    write_file: WriteKeyFile,
-    locations: &KeyLocations,
-) -> Result<ResolvedKey, AgentError> {
-    let key_path = &locations.key_path;
-    let file_key = read_key_file(key_path)?;
-    let mut notices = Vec::new();
-    let entry = &locations.entry;
-    let stored = match vault {
-        Some(vault) => vault.get(entry).and_then(|value| {
-            value
-                .map(|raw| {
-                    decode_store_key(raw.trim()).map_err(|_| {
-                        "the credential store's entry is not a token store key".to_string()
-                    })
-                })
-                .transpose()
-        }),
-        None => Ok(None),
-    };
-    let places = Places {
-        vault,
-        entry,
-        key_path,
-        in_use,
-        write_file,
-    };
-    let stored = match (stored, in_use) {
-        (Ok(stored), _) => stored,
-        // Not in use, the credential store is only looked at: what it says cannot stop the file.
-        (Err(reason), false) => {
-            if file_key.is_none() {
-                refuse_if_sealed(store, key_path, &unreadable(&reason))?;
-            }
-            None
-        }
-        (Err(reason), true) => {
-            let key = file_key_or_new(store, key_path, file_key, &unreadable(&reason))?;
-            notices.push(Notice::Fallback(reason));
-            return Ok(ResolvedKey { key, notices });
-        }
-    };
-    let key = match (stored, file_key) {
-        (None, None) => {
-            refuse_if_sealed(store, key_path, &no_key_anywhere(vault.is_some()))?;
-            let key: StoreKey = rand::random();
-            let mut in_file = !in_use;
-            if let (true, Some(vault)) = (in_use, vault) {
-                if let Err(reason) = store_and_confirm(vault, entry, &key) {
-                    notices.push(Notice::Fallback(reason));
-                    in_file = true;
-                }
-            }
-            if in_file {
-                write_key_file(key_path, &key)?;
-            }
-            return Ok(ResolvedKey { key, notices });
-        }
-        (Some(stored), Some(file)) if stored != file => {
-            // Another process may seal with either key before this one does, so only a sealed
-            // store that opens with one of them lets the other go.
-            let Some(envelope) = sealed_envelope(store)? else {
-                notices.push(Notice::BothKept);
-                let key = if in_use { stored } else { file };
-                return Ok(ResolvedKey { key, notices });
-            };
-            let (key, source) = places.pick_opening_key(store, &envelope, stored, file)?;
-            notices.push(Notice::Conflict(source));
-            key
-        }
-        (Some(key), _) | (None, Some(key)) => key,
-    };
-    places.settle(key, stored, file_key, &mut notices);
-    Ok(ResolvedKey { key, notices })
-}
-
-fn migrate_legacy_key(
-    vault: Option<&dyn KeyVault>,
-    in_use: bool,
-    write_file: WriteKeyFile,
-    legacy: &KeyLocations,
-    target: &KeyLocations,
-    mut resolved: ResolvedKey,
-) -> Result<ResolvedKey, AgentError> {
-    let key = resolved.key;
-    let places = Places {
-        vault,
-        entry: &target.entry,
-        key_path: &target.key_path,
-        in_use,
-        write_file,
-    };
-    // The link and target can share a sidecar. Remove only a file that predates the copy.
-    let original_file = hermes_config::file_identity(&legacy.key_path);
-    places.settle(key, None, None, &mut resolved.notices);
-
-    let target_key = if in_use {
-        optional_vault_key(vault, &target.entry)
-    } else {
-        read_key_file(&target.key_path).ok().flatten()
-    };
-    if target_key != Some(key) {
-        return Ok(resolved);
-    }
-
-    if let Some(original) = original_file {
-        let unchanged = hermes_config::file_identity(&legacy.key_path)
-            .is_some_and(|current| current.same_file(&original));
-        if unchanged && read_key_file(&legacy.key_path).ok().flatten() == Some(key) {
-            if let Err(error) = std::fs::remove_file(&legacy.key_path) {
-                resolved
-                    .notices
-                    .push(Notice::KeyFileKept(error.to_string()));
-            }
-        }
-    }
-    if let Some(vault) = vault {
-        if optional_vault_key(Some(vault), &legacy.entry) == Some(key) {
-            if let Err(error) = vault.delete(&legacy.entry) {
-                resolved.notices.push(Notice::EntryKept(error));
-            }
-        }
-    }
-    Ok(resolved)
-}
-
 /// Where a key can live, and which of the 2 places the setting uses.
 struct Places<'a> {
+    path: &'a StorePath,
     vault: Option<&'a dyn KeyVault>,
     entry: &'a str,
     key_path: &'a Path,
@@ -694,6 +252,105 @@ struct Places<'a> {
 }
 
 impl Places<'_> {
+    fn stored_key(&self) -> Result<Option<StoreKey>, String> {
+        let Some(vault) = self.vault else {
+            return Ok(None);
+        };
+        vault
+            .get(self.entry)?
+            .map(|raw| {
+                decode_store_key(raw.trim()).map_err(|_| {
+                    "the credential store's entry is not a token store key".to_string()
+                })
+            })
+            .transpose()
+    }
+
+    fn resolve(&self) -> Result<ResolvedKey, AgentError> {
+        let store = &self.path.target;
+        let file = read_key_file(self.key_path)?;
+        let stored = match self.stored_key() {
+            Ok(stored) => stored,
+            Err(reason) if self.in_use => {
+                self.path.check()?;
+                let key = file_key_or_new(store, self.key_path, file, &unreadable(&reason))?;
+                return Ok(ResolvedKey {
+                    key,
+                    notices: vec![Notice::Fallback(reason)],
+                });
+            }
+            // With the vault off, a failed lookup cannot prevent reading an existing file.
+            Err(reason) => {
+                if file.is_none() {
+                    refuse_if_sealed(store, self.key_path, &unreadable(&reason))?;
+                }
+                None
+            }
+        };
+        self.choose_key(stored, file)
+    }
+
+    fn choose_key(
+        &self,
+        stored: Option<StoreKey>,
+        file_key: Option<StoreKey>,
+    ) -> Result<ResolvedKey, AgentError> {
+        let mut notices = Vec::new();
+        let store = &self.path.target;
+        let key = match (stored, file_key) {
+            (None, None) => return self.new_key(store),
+            (Some(stored), Some(file)) if stored != file => {
+                // Another process may seal with either key before this one does, so only a sealed
+                // store that opens with one of them lets the other go.
+                let Some(envelope) = sealed_envelope(store)? else {
+                    notices.push(Notice::BothKept);
+                    let key = if self.in_use { stored } else { file };
+                    return Ok(ResolvedKey { key, notices });
+                };
+                let (key, source) = self.pick_opening_key(store, &envelope, stored, file)?;
+                notices.push(Notice::Conflict(source));
+                key
+            }
+            (Some(key), _) | (None, Some(key)) => key,
+        };
+        self.settle(key, stored, file_key, &mut notices)?;
+        Ok(ResolvedKey { key, notices })
+    }
+
+    fn new_key(&self, store: &Path) -> Result<ResolvedKey, AgentError> {
+        let mut notices = Vec::new();
+        refuse_if_sealed(store, self.key_path, &no_key_anywhere(self.vault.is_some()))?;
+        let key: StoreKey = rand::random();
+        let mut in_file = !self.in_use;
+        if let (true, Some(vault)) = (self.in_use, self.vault) {
+            self.path.check()?;
+            if let Err(reason) = store_and_confirm(vault, self.entry, &key) {
+                notices.push(Notice::Fallback(reason));
+                in_file = true;
+            }
+        }
+        if in_file {
+            self.path.check()?;
+            write_key_file(self.key_path, &key)?;
+        }
+        Ok(ResolvedKey { key, notices })
+    }
+
+    fn copy_and_confirm(&self, key: &StoreKey) -> Result<(), Notice> {
+        if self.in_use {
+            self.vault
+                .map_or_else(
+                    || Err("no credential store".to_string()),
+                    |vault| store_and_confirm(vault, self.entry, key),
+                )
+                .map_err(Notice::Fallback)
+        } else {
+            (self.write_file)(self.key_path, key)
+                .and_then(|()| confirm_key_file(self.key_path, key))
+                .map_err(|e| Notice::MoveFailed(e.to_string()))
+        }
+    }
+
     /// Leaves `key` in the place the setting uses and nowhere else. The other place held the same
     /// key or a stale one. A copy that fails (or does not read back) changes nothing, so the
     /// original stays where it was and the next open tries again.
@@ -703,27 +360,17 @@ impl Places<'_> {
         stored: Option<StoreKey>,
         file: Option<StoreKey>,
         notices: &mut Vec<Notice>,
-    ) {
+    ) -> Result<(), AgentError> {
         let (here, there) = if self.in_use {
             (stored, file)
         } else {
             (file, stored)
         };
         if here != Some(key) {
-            let copied = if self.in_use {
-                self.vault
-                    .map_or(Err("no credential store".to_string()), |vault| {
-                        store_and_confirm(vault, self.entry, &key)
-                    })
-                    .map_err(Notice::Fallback)
-            } else {
-                (self.write_file)(self.key_path, &key)
-                    .and_then(|()| confirm_key_file(self.key_path, &key))
-                    .map_err(|e| Notice::MoveFailed(e.to_string()))
-            };
-            if let Err(notice) = copied {
+            self.path.check()?;
+            if let Err(notice) = self.copy_and_confirm(&key) {
                 notices.push(notice);
-                return;
+                return Ok(());
             }
             notices.push(if self.in_use {
                 Notice::Migrated
@@ -731,18 +378,23 @@ impl Places<'_> {
                 Notice::MovedToKeyFile
             });
         }
-        if there.is_none() {
-            return;
+        if there.is_some() {
+            // The directory may have moved whilst the vault confirmed the copy.
+            self.path.check()?;
+            if let Err(notice) = self.retire_other_key() {
+                notices.push(notice);
+            }
         }
-        let removed = if self.in_use {
+        Ok(())
+    }
+
+    fn retire_other_key(&self) -> Result<(), Notice> {
+        if self.in_use {
             std::fs::remove_file(self.key_path).map_err(|e| Notice::KeyFileKept(e.to_string()))
         } else {
             self.vault
                 .map_or(Ok(()), |vault| vault.delete(self.entry))
                 .map_err(Notice::EntryKept)
-        };
-        if let Err(notice) = removed {
-            notices.push(notice);
         }
     }
 
