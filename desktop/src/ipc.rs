@@ -394,12 +394,16 @@ async fn resolve_or_create_session(
 fn spawn_stream_forwarder<R: Runtime>(
     app: AppHandle<R>,
     generation: u64,
+    pending: Vec<RpcEvent>,
     mut events: mpsc::Receiver<RpcEvent>,
     replay_epoch: String,
     so_far: RepliesSoFar,
 ) {
     tokio::spawn(async move {
         let mut accumulator = StreamAccumulator::for_connection(replay_epoch, so_far);
+        for event in pending {
+            forward_rpc_event(&app, generation, &mut accumulator, event).await;
+        }
         while let Some(event) = events.recv().await {
             forward_rpc_event(&app, generation, &mut accumulator, event).await;
         }
@@ -491,6 +495,11 @@ pub fn configure_builder<R: Runtime>(builder: Builder<R>, state: AppState) -> Bu
                 "answer_approval" => dispatch_async(invoke, answer_approval),
                 "move_recovery_file" => dispatch_async(invoke, turns::move_recovery_file),
                 "load_unsent" | "save_unsent" => unsent::dispatch(invoke),
+                "finish_close" => {
+                    // Calling close here would trigger the page's close listener again.
+                    let result = invoke.message.webview().window().destroy();
+                    invoke.resolver.respond(result.map_err(Into::into));
+                }
                 "restore_session" => dispatch_async(invoke, |app, _: Value| restore_session(app)),
                 "load_session_history" => {
                     dispatch_async(invoke, |app, args: SessionIdArgs| {
