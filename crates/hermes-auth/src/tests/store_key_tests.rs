@@ -357,6 +357,22 @@ fn an_old_key_file_that_cannot_be_removed_is_reported() {
 // 2. A credential store that cannot be used.
 
 #[test]
+fn a_requested_but_absent_vault_keeps_the_working_key_file() {
+    let dir = tempdir().unwrap();
+    let store = sealed_store(dir.path(), &key(1));
+    write_key_file(&store, &key(1));
+
+    let opened = store_key::resolve(&store, None, true).unwrap();
+    assert_eq!(opened.key, key(1));
+    assert_eq!(
+        opened.notices,
+        [Notice::Fallback("no credential store".into())]
+    );
+    assert_eq!(key_file(&store), Some(b64(&key(1))));
+    assert!(opens(&store, &opened.key));
+}
+
+#[test]
 fn an_unusable_credential_store_falls_back_to_the_key_file() {
     for reason in [
         "no credential store",
