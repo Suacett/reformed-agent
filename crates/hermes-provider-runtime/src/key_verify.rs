@@ -193,7 +193,7 @@ async fn verify_api_key_inner(req: &ApiKeyVerificationRequest) -> ApiKeyVerifica
                     .to_string(),
             );
         }
-        if !is_safe_custom_endpoint_url(custom_url) {
+        if custom_url.chars().any(char::is_control) || !is_safe_custom_endpoint_url(custom_url) {
             return invalid_result(
                 runtime_provider,
                 model,
